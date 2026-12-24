@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { storeToRefs } from "pinia";
 import Button from "primevue/button";
 import Dialog from "primevue/dialog";
 import Select from "primevue/select";
 import QzoneText from "../components/QzoneText.vue";
-import { loadRemoteImageBlob } from "../utils/archiveImage";
+import { useAuthStore } from "../stores/auth";
+import { imageErrorLabel, isUnavailableImageError, loadRemoteImageBlob } from "../utils/archiveImage";
 import { getArchivedFeed, listArchivedMedia, loadArchivedImage, loadArchivedVideo, type ArchiveItem, type ArchiveMediaItem } from "../utils/qzone";
 
+const authStore = useAuthStore();
+const { loggedIn } = storeToRefs(authStore);
 const PAGE_SIZE = 60;
 const media = ref<ArchiveMediaItem[]>([]);
 const years = ref<number[]>([]);
@@ -34,6 +38,10 @@ const formatTime = (seconds: number) => seconds ? new Intl.DateTimeFormat("zh-CN
 const avatarUrl = (uin?: string) => uin ? `https://qlogo2.store.qq.com/qzone/${uin}/${uin}/50?${Date.now()}` : "";
 
 async function load(reset = false) {
+  if (!loggedIn.value) {
+    if (reset) { media.value = []; total.value = 0; years.value = []; selectedYear.value = 0; error.value = ""; }
+    return;
+  }
   if (loading.value || (!reset && !hasMore.value)) return;
   loading.value = true;
   error.value = "";
@@ -75,12 +83,20 @@ async function loadImage(url: string, dynamicId?: number, pictureIndex?: number)
         imageSources[url] = convertFileSrc(await loadArchivedImage(dynamicId, pictureIndex));
         return;
       } catch (reason) {
+        if (isUnavailableImageError(reason)) {
+          imageErrors[url] = imageErrorLabel(reason);
+          return;
+        }
         console.warn("本地媒体图片加载失败，改用原始地址", reason);
       }
     }
     await loadRemoteImage(url);
-  } catch (reason) { imageErrors[url] = String(reason); console.error("媒体图片加载失败", reason); }
+  } catch (reason) { imageErrors[url] = imageErrorLabel(reason); console.warn("媒体图片加载失败", reason); }
   finally { imageLoading[url] = false; }
+}
+function retryImage(url: string, dynamicId?: number, pictureIndex?: number) {
+  if (imageErrors[url] === "原图已失效") return;
+  void loadImage(url, dynamicId, pictureIndex);
 }
 async function loadRemoteImage(url: string) {
   imageSources[url] = await loadRemoteImageBlob(url);
@@ -97,7 +113,7 @@ async function handleImageError(url: string) {
   imageFallbackAttempted[url] = true;
   imageLoading[url] = true;
   try { await loadRemoteImage(url); }
-  catch (reason) { imageErrors[url] = String(reason); }
+  catch (reason) { imageErrors[url] = imageErrorLabel(reason); }
   finally { imageLoading[url] = false; }
 }
 
@@ -131,8 +147,8 @@ function releaseVideo() {
 
 watch(selectedYear, () => void load(true));
 watch(detailVisible, (visible) => { if (!visible) releaseVideo(); });
+watch(loggedIn, () => void load(true), { immediate: true });
 onMounted(() => {
-  void load(true);
   loadObserver = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void load(); }, { rootMargin: "500px 0px" });
   const sentinel = document.querySelector(".media-load-sentinel");
   if (sentinel) loadObserver.observe(sentinel);
@@ -155,14 +171,14 @@ onBeforeUnmount(() => {
       <button v-for="item in media" :key="item.key" type="button" class="media-tile" :aria-label="`查看 ${item.authorName || 'QQ 用户'} 于 ${formatTime(item.publishedAt)} 发布的${item.mediaType === 'video' ? '视频' : '照片'}`" @click="openOriginal(item)">
         <div class="media-tile-visual" :data-media-image="item.mediaType === 'photo' ? item.url : item.coverUrl" :data-dynamic-id="item.mediaType === 'photo' ? item.dynamicId : undefined" :data-picture-index="item.mediaType === 'photo' ? item.pictureIndex : undefined">
           <img v-if="imageSources[item.mediaType === 'photo' ? item.url : (item.coverUrl || '')]" :src="imageSources[item.mediaType === 'photo' ? item.url : (item.coverUrl || '')]" :alt="`${item.authorName || 'QQ 用户'}的归档${item.mediaType === 'video' ? '视频封面' : '照片'}`" width="640" height="480" loading="lazy" decoding="async" @error="handleImageError(item.mediaType === 'photo' ? item.url : (item.coverUrl || ''))" />
-          <span v-else class="media-placeholder"><i :class="item.mediaType === 'video' ? 'pi pi-video' : 'pi pi-image'" /><span v-if="item.mediaType === 'photo' && imageErrors[item.url]" class="media-image-retry" :title="imageErrors[item.url]" role="button" tabindex="0" @click.stop="loadImage(item.url, item.dynamicId, item.pictureIndex)" @keydown.enter.stop="loadImage(item.url, item.dynamicId, item.pictureIndex)">加载失败，重试</span><template v-else>{{ imageLoading[item.mediaType === 'photo' ? item.url : (item.coverUrl || '')] ? '正在尝试多个图片地址' : item.mediaType === 'video' ? '视频' : '照片' }}</template></span>
+          <span v-else class="media-placeholder"><i :class="item.mediaType === 'video' ? 'pi pi-video' : 'pi pi-image'" /><span v-if="item.mediaType === 'photo' && imageErrors[item.url]" class="media-image-retry" :class="{ 'is-unavailable': imageErrors[item.url] === '原图已失效' }" :title="imageErrors[item.url]" :role="imageErrors[item.url] === '原图已失效' ? undefined : 'button'" :tabindex="imageErrors[item.url] === '原图已失效' ? -1 : 0" @click.stop="retryImage(item.url, item.dynamicId, item.pictureIndex)" @keydown.enter.stop="retryImage(item.url, item.dynamicId, item.pictureIndex)">{{ imageErrors[item.url] }}</span><template v-else>{{ imageLoading[item.mediaType === 'photo' ? item.url : (item.coverUrl || '')] ? '正在尝试多个图片地址' : item.mediaType === 'video' ? '视频' : '照片' }}</template></span>
           <span v-if="item.mediaType === 'video'" class="media-video-mark"><i class="pi pi-play" /></span>
           <time>{{ new Date(item.publishedAt * 1000).getFullYear() }}</time>
         </div>
         <span class="media-tile-meta"><strong>{{ item.authorName || "QQ 用户" }}</strong><small>{{ formatTime(item.publishedAt) }}</small><span v-if="item.content">{{ item.content }}</span></span>
       </button>
     </section>
-    <div v-else-if="!loading" class="media-empty surface-card"><i class="pi pi-images" /><h3>暂无媒体内容</h3><p>{{ selectedYear ? `${selectedYear} 年没有归档照片或视频` : "完成动态归档后，照片和视频会显示在这里" }}</p></div>
+    <div v-else-if="!loading" class="media-empty surface-card"><i class="pi pi-images" /><h3>{{ loggedIn ? "暂无媒体内容" : "请先登录 QQ 空间" }}</h3><p>{{ !loggedIn ? "登录后会显示当前 QQ 号已归档的照片和视频。" : selectedYear ? `${selectedYear} 年没有归档照片或视频` : "完成动态归档后，照片和视频会显示在这里" }}</p></div>
     <div class="media-load-sentinel"><i v-if="loading" class="pi pi-spin pi-spinner" /><Button v-else-if="hasMore" label="加载更多" severity="secondary" text @click="load()" /><span v-else-if="media.length">已经到底了</span></div>
   </div>
 
@@ -171,7 +187,7 @@ onBeforeUnmount(() => {
     <article v-else-if="detail" class="media-original">
       <header><span class="archive-avatar"><img v-if="detail.authorUin" :src="avatarUrl(detail.authorUin)" referrerpolicy="no-referrer" /><i v-else class="pi pi-user" /></span><div><strong>{{ detail.authorName || "QQ 用户" }}</strong><small><span v-if="detail.authorUin">QQ {{ detail.authorUin }} · </span>{{ formatTime(detail.publishedAt) }}</small></div></header>
       <p v-if="detail.content" class="media-original-content"><QzoneText :value="detail.content" /></p>
-      <div v-if="detail.pictureUrls.length" class="media-original-pictures"><template v-for="(url, index) in detail.pictureUrls" :key="url"><img v-if="imageSources[url]" :src="imageSources[url]" @error="handleImageError(url)" /><button v-else type="button" class="media-detail-image-placeholder" :title="imageErrors[url]" @click="loadImage(url, detail.id, index)"><i class="pi pi-image" />{{ imageErrors[url] ? "加载失败，重试" : "图片加载中" }}</button></template></div>
+      <div v-if="detail.pictureUrls.length" class="media-original-pictures"><template v-for="(url, index) in detail.pictureUrls" :key="url"><img v-if="imageSources[url]" :src="imageSources[url]" @error="handleImageError(url)" /><button v-else type="button" class="media-detail-image-placeholder" :title="imageErrors[url]" :disabled="imageErrors[url] === '原图已失效'" @click="retryImage(url, detail.id, index)"><i class="pi pi-image" />{{ imageErrors[url] || "图片加载中" }}</button></template></div>
       <video v-if="videoSource" class="archive-video" :src="videoSource" controls autoplay playsinline />
       <button v-else-if="detail.videoUrl" type="button" class="archive-video-cover media-detail-video" @click="playVideo"><img v-if="detail.videoCoverUrl && imageSources[detail.videoCoverUrl]" :src="imageSources[detail.videoCoverUrl]" /><span class="video-cover-shade"><span class="video-play-button"><i :class="videoLoading ? 'pi pi-spin pi-spinner' : 'pi pi-play'" /></span><strong>{{ videoLoading ? "正在加载视频…" : "点击播放视频" }}</strong><small>{{ videoError || "视频将在点击后下载" }}</small></span></button>
       <div class="archive-assets"><span><i class="pi pi-heart" />{{ detail.likeCount }} 个赞</span><span><i class="pi pi-comment" />{{ detail.commentCount }} 条评论</span></div>

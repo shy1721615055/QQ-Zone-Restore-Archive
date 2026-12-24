@@ -175,8 +175,10 @@ pub struct QLoginState {
     session: Mutex<Option<LoginSession>>,
     last_user_agent: Mutex<Option<String>>,
     restore_attempted: Mutex<bool>,
+    restore_task: Mutex<Option<tokio::task::JoinHandle<Result<Option<LoginSession>, String>>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct QzoneAuth {
     pub uin: String,
     pub g_tk: i64,
@@ -198,6 +200,7 @@ impl QLoginState {
             session: Mutex::new(None),
             last_user_agent: Mutex::new(None),
             restore_attempted: Mutex::new(false),
+            restore_task: Mutex::new(None),
         }
     }
 
@@ -257,11 +260,30 @@ impl QLoginState {
         // macOS can leave an old ad-hoc development signature waiting on a
         // Keychain ACL prompt. Never hold the restore mutex across that
         // blocking lookup, and never let it freeze QR/web login indefinitely.
-        let task = tokio::task::spawn_blocking(load_persisted_login);
-        let restored = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .map_err(|_| "读取系统凭据超时，请重新登录以授权当前应用".to_owned())?
-            .map_err(|error| format!("读取系统凭据任务失败：{error}"))??;
+        // Reuse the same in-flight lookup after a timeout so repeated status
+        // checks do not stack multiple Keychain authorization prompts.
+        let mut task_guard = self.restore_task.lock().await;
+        if self.session.lock().await.is_some() {
+            return Ok(true);
+        }
+        if *self.restore_attempted.lock().await {
+            return Ok(false);
+        }
+        if task_guard.is_none() {
+            *task_guard = Some(tokio::task::spawn_blocking(load_persisted_login));
+        }
+        let completed = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            task_guard.as_mut().expect("restore task must exist"),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return Err("读取系统凭据超时，请重新登录以授权当前应用".to_owned()),
+        };
+        *task_guard = None;
+        drop(task_guard);
+        let restored = completed.map_err(|error| format!("读取系统凭据任务失败：{error}"))??;
         // A locked desktop session can temporarily deny keychain access. Only
         // cache a completed lookup; transient credential-store errors must be
         // allowed to retry after the user unlocks or focuses the app again.

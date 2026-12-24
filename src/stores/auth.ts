@@ -22,6 +22,15 @@ interface QrLoginStart {
 
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+async function resolveLoginUser(auth: LoginCredentials): Promise<LoginUser> {
+  try {
+    return await getQzoneLoginUser(auth);
+  } catch (error) {
+    console.warn("读取 QQ 用户资料失败，使用 QQ 号代替昵称", error);
+    return { uin: auth.uin, nickname: `QQ ${auth.uin}` };
+  }
+}
+
 export const useAuthStore = defineStore("auth", () => {
   const dialogVisible = ref(false);
   const loading = ref(false);
@@ -45,7 +54,7 @@ export const useAuthStore = defineStore("auth", () => {
       message.value = result.message;
       if (result.status === "success" && result.auth) {
         credentials.value = result.auth;
-        user.value = await getQzoneLoginUser(result.auth);
+        user.value = await resolveLoginUser(result.auth);
         syncCookiesToWebview().catch(() => {});
       }
     } catch {
@@ -88,7 +97,7 @@ export const useAuthStore = defineStore("auth", () => {
           if (!result.auth) throw new Error("Rust 后端未返回完整登录凭证");
           message.value = "正在获取用户资料…";
           credentials.value = result.auth;
-          user.value = await getQzoneLoginUser(result.auth);
+          user.value = await resolveLoginUser(result.auth);
           syncCookiesToWebview().catch(() => {});
           await delay(700);
           dialogVisible.value = false;
@@ -133,7 +142,7 @@ export const useAuthStore = defineStore("auth", () => {
         if (result.status === "success") {
           if (!result.auth) throw new Error("后端未返回登录凭证");
           credentials.value = result.auth;
-          user.value = await getQzoneLoginUser(result.auth);
+          user.value = await resolveLoginUser(result.auth);
           syncCookiesToWebview().catch(() => {});
           await delay(700);
           dialogVisible.value = false;

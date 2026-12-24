@@ -2,17 +2,23 @@
 import { storeToRefs } from "pinia";
 import { onMounted, ref, watch } from "vue";
 import Button from "primevue/button";
+import Checkbox from "primevue/checkbox";
 import Dialog from "primevue/dialog";
 import InputNumber from "primevue/inputnumber";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useAuthStore } from "../stores/auth";
-import { DEFAULT_ARCHIVE_INTERVAL, MIN_ARCHIVE_INTERVAL, getArchiveInterval, resetAppSettings, setArchiveInterval } from "../utils/appSettings";
+import {
+  DEFAULT_ARCHIVE_INTERVAL, DEFAULT_HISTORY_SCAN, MAX_HISTORY_MAX_OFFSET, MIN_ARCHIVE_INTERVAL,
+  MIN_HISTORY_MAX_OFFSET, getArchiveInterval, getHistoryScanSettings, resetAppSettings,
+  setArchiveInterval, setHistoryScanSettings,
+} from "../utils/appSettings";
 import { deleteAllAppData } from "../utils/qzone";
 
 const authStore = useAuthStore();
 const { loggedIn, user } = storeToRefs(authStore);
 const intervalMs = ref(getArchiveInterval());
+const historyScan = ref(getHistoryScanSettings());
 const privacyVisible = ref(false);
 const deleteVisible = ref(false);
 const deleting = ref(false);
@@ -28,12 +34,14 @@ onMounted(async () => {
 });
 
 watch(intervalMs, (value) => { intervalMs.value = setArchiveInterval(value); });
+watch(historyScan, (value) => { setHistoryScanSettings(value); }, { deep: true });
 
 async function deleteEverything() {
   deleting.value = true; error.value = "";
   try {
     await deleteAllAppData();
     resetAppSettings(); intervalMs.value = DEFAULT_ARCHIVE_INTERVAL;
+    historyScan.value = { ...DEFAULT_HISTORY_SCAN };
     await authStore.logout();
     deleteVisible.value = false;
   } catch (reason) { error.value = String(reason); }
@@ -52,6 +60,15 @@ async function deleteEverything() {
     <article class="surface-card settings-card interval-setting">
       <div class="settings-copy"><span class="settings-icon tone-green"><i class="pi pi-clock" /></span><div><h3>单页获取间隔</h3><p>每读取一页后等待一段时间再请求下一页，间隔越久越稳定。</p></div></div>
       <div class="interval-control"><InputNumber v-model="intervalMs" :min="MIN_ARCHIVE_INTERVAL" :max="30000" :step="500" suffix=" ms" show-buttons button-layout="horizontal" decrement-button-icon="pi pi-minus" increment-button-icon="pi pi-plus" /><small>最低 2000ms，建议 3000–5000ms</small></div>
+    </article>
+
+    <article class="surface-card settings-card interval-setting">
+      <div class="settings-copy"><span class="settings-icon tone-purple"><i class="pi pi-search" /></span><div><h3>全量历史回溯</h3><p>从 QQ 空间最早可存在的 2005 年开始，一直扫描到当前年份。启用后先不分时间顺序完整扫描，再按半年时间窗补查更早记录；若接口不支持时间过滤，会保留完整扫描结果并跳过重复时间窗。</p></div></div>
+      <div class="interval-control">
+        <label><Checkbox v-model="historyScan.enabled" binary /><span>启用全量历史回溯</span></label>
+        <InputNumber v-model="historyScan.maxOffset" :min="MIN_HISTORY_MAX_OFFSET" :max="MAX_HISTORY_MAX_OFFSET" :step="1000" :disabled="!historyScan.enabled" />
+        <small>最大 offset 默认 200,000，可继续调高；完整扫描可能跨多个限流周期，断点会自动保存</small>
+      </div>
     </article>
 
     <article class="surface-card settings-card">
