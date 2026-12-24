@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, ref, watch } from "vue";
+import { storeToRefs } from "pinia";
 import Button from "primevue/button";
 import Dialog from "primevue/dialog";
 import InputText from "primevue/inputtext";
 import Select from "primevue/select";
 import QzoneText from "../components/QzoneText.vue";
+import { useAuthStore } from "../stores/auth";
 import { listContactCommentThreads, listInteractors, type ArchiveItem, type Interactor } from "../utils/qzone";
 
+const authStore = useAuthStore();
+const { loggedIn } = storeToRefs(authStore);
 const contacts = ref<Interactor[]>([]);
 const loading = ref(false);
 const error = ref("");
@@ -72,6 +76,7 @@ async function openComments(contact: Interactor) {
 }
 
 async function load() {
+  if (!loggedIn.value) { contacts.value = []; error.value = ""; return; }
   loading.value = true;
   error.value = "";
   try {
@@ -83,7 +88,7 @@ async function load() {
   }
 }
 
-onMounted(load);
+watch(loggedIn, () => void load(), { immediate: true });
 </script>
 
 <template>
@@ -163,8 +168,8 @@ onMounted(load);
 
     <section v-else class="surface-card empty-state page-empty">
       <span><i class="pi pi-users" /></span>
-      <h2>{{ query ? "没有匹配的联系人" : "暂无联系人数据" }}</h2>
-      <p>{{ query ? "尝试更换搜索关键词。" : "请先前往任务页执行归档，归档后这里会显示与你互动过的联系人。" }}</p>
+      <h2>{{ !loggedIn ? "请先登录 QQ 空间" : query ? "没有匹配的联系人" : "暂无联系人数据" }}</h2>
+      <p>{{ !loggedIn ? "登录后会显示当前 QQ 号的归档互动联系人。" : query ? "尝试更换搜索关键词。" : "请先前往任务页执行归档，归档后这里会显示与你互动过的联系人。" }}</p>
     </section>
 
     <Dialog v-model:visible="commentsVisible" modal :draggable="false" class="contact-comments-dialog" :header="`${selectedContact?.nickname || selectedContact?.uin || '联系人'} · 评论往来`">

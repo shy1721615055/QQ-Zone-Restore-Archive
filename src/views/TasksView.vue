@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { storeToRefs } from "pinia";
 import Button from "primevue/button";
 import ProgressBar from "primevue/progressbar";
 import Tag from "primevue/tag";
 import {
-  cancelFeedArchive, getArchiveProgress, listArchiveSkips, retryArchiveSkip, startFeedArchive,
+  cancelFeedArchive, getArchiveProgress, listArchiveSkips, retryArchiveSkip,
   type ArchiveProgress, type ArchiveSkipItem,
 } from "../utils/qzone";
+import { startFeedArchiveWithHistory } from "../utils/archiveHistory";
 import { useAuthStore } from "../stores/auth";
-import { getArchiveInterval } from "../utils/appSettings";
+import { getArchiveInterval, getHistoryScanSettings } from "../utils/appSettings";
 
 const authStore = useAuthStore();
 const { loggedIn } = storeToRefs(authStore);
@@ -18,25 +19,34 @@ const skips = ref<ArchiveSkipItem[]>([]);
 const retryingId = ref<number>();
 const skipNotice = ref("");
 const currentTime = ref(Date.now());
+const historySettings = ref(getHistoryScanSettings());
 let timer: ReturnType<typeof setInterval> | undefined;
 const running = computed(() => progress.value.status === "running");
 const rateLimited = computed(() => progress.value.status === "limited");
 const remainingSeconds = computed(() => Math.max(0, Math.ceil((Number(progress.value.retryAt || 0) * 1000 - currentTime.value) / 1000)));
 const rateWaiting = computed(() => rateLimited.value && remainingSeconds.value > 0);
 const remainingText = computed(() => `${String(Math.floor(remainingSeconds.value / 60)).padStart(2, "0")}:${String(remainingSeconds.value % 60).padStart(2, "0")}`);
-const severity = computed(() => ({ completed: "success", error: "danger", cancelled: "warn", limited: "warn", running: "info", idle: "secondary" }[progress.value.status]));
-const statusText = computed(() => ({ idle: "未开始", running: "进行中", completed: "已完成", cancelled: "已取消", limited: "频率保护", error: "失败" }[progress.value.status]));
+const severity = computed(() => ({ completed: "success", partial: "warn", error: "danger", cancelled: "warn", limited: "warn", running: "info", idle: "secondary" }[progress.value.status]));
+const statusText = computed(() => ({ idle: "未开始", running: "进行中", completed: "已完成", partial: "部分完成", cancelled: "已取消", limited: "频率保护", error: "失败" }[progress.value.status]));
 
 async function refresh() {
-  try { progress.value = await getArchiveProgress(); } catch { /* 保留当前状态 */ }
   if (!loggedIn.value) { skips.value = []; return; }
+  try { progress.value = await getArchiveProgress(); } catch { /* 保留当前状态 */ }
   try { skips.value = await listArchiveSkips(); } catch { /* 保留当前列表 */ }
 }
 function beginPolling() { clearInterval(timer); timer = setInterval(() => { currentTime.value = Date.now(); void refresh(); }, 1500); }
 async function start() {
   if (!loggedIn.value) return;
+  historySettings.value = getHistoryScanSettings();
   beginPolling();
-  try { progress.value = await startFeedArchive(getArchiveInterval()); }
+  try {
+    progress.value = await startFeedArchiveWithHistory(
+      getArchiveInterval(),
+      historySettings.value.enabled
+        ? { maxOffset: historySettings.value.maxOffset }
+        : undefined,
+    );
+  }
   catch { await refresh(); }
   finally { await refresh(); if (progress.value.status === "limited") beginPolling(); else { clearInterval(timer); timer = undefined; } }
 }
@@ -63,6 +73,12 @@ function offsetLabel(item: ArchiveSkipItem) {
   return end > item.cursorOffset ? `${item.cursorOffset}–${end}` : String(item.cursorOffset);
 }
 onMounted(async () => { await refresh(); currentTime.value = Date.now(); if (running.value || rateLimited.value) beginPolling(); });
+watch(loggedIn, async (active) => {
+  if (!active) { skips.value = []; return; }
+  await refresh();
+  currentTime.value = Date.now();
+  if (running.value || rateLimited.value) beginPolling();
+});
 onBeforeUnmount(() => clearInterval(timer));
 </script>
 
@@ -70,11 +86,12 @@ onBeforeUnmount(() => clearInterval(timer));
   <section class="surface-card task-card">
     <div class="section-heading"><div><p class="section-kicker">ARCHIVE JOB</p><h3>QQ 空间动态归档</h3></div><Tag :value="statusText" :severity="severity" /></div>
     <p class="task-message">{{ progress.message }}</p>
+    <p v-if="historySettings.enabled" class="task-message"><i class="pi pi-search" /> 全量历史回溯已启用：2005 年至今，最大 offset {{ historySettings.maxOffset.toLocaleString() }}。达到限流后会保存断点，等待后继续即可。</p>
     <ProgressBar v-if="running" mode="indeterminate" style="height: 7px" />
     <div v-if="rateLimited" class="task-rate-limit"><span><i class="pi pi-shield" /></span><div><strong>接口频率保护</strong><p>为防止接口请求过于频繁，每 10 分钟最多请求 300 页。归档进度已保存，{{ rateWaiting ? `等待 ${remainingText} 后可继续` : "现在可以继续归档" }}。</p></div><b v-if="rateWaiting">{{ remainingText }}</b></div>
     <div class="task-stats"><div><span>已读取页数</span><strong>{{ progress.pages }}</strong></div><div><span>接口记录</span><strong>{{ progress.fetched }}</strong></div><div><span>写入记录</span><strong>{{ progress.saved }}</strong></div><div><span>待重试异常</span><strong>{{ progress.skipped }}</strong></div></div>
     <div v-if="!loggedIn" class="task-login-notice"><span><i class="pi pi-lock" /></span><div><strong>请先登录 QQ 空间</strong><p>登录后才能创建或继续归档任务。</p></div><Button label="立即登录" icon="pi pi-sign-in" size="small" @click="authStore.openLogin" /></div>
-    <div class="task-actions"><Button :label="running ? '归档中…' : rateWaiting ? `请等待 ${remainingText}` : rateLimited ? '继续归档' : '开始归档'" icon="pi pi-download" :disabled="running || rateWaiting || !loggedIn" @click="start" /><Button v-if="running" label="取消" icon="pi pi-times" severity="secondary" outlined @click="cancel" /></div>
+    <div class="task-actions"><Button :label="running ? '归档中…' : rateWaiting ? `请等待 ${remainingText}` : rateLimited || progress.status === 'partial' ? '继续归档' : '开始归档'" icon="pi pi-download" :disabled="running || rateWaiting || !loggedIn" @click="start" /><Button v-if="running" label="取消" icon="pi pi-times" severity="secondary" outlined @click="cancel" /></div>
   </section>
 
   <section v-if="skips.length" class="surface-card task-skips">
@@ -97,6 +114,7 @@ onBeforeUnmount(() => clearInterval(timer));
     <div class="task-tips-heading"><span><i class="pi pi-info-circle" /></span><h4>温馨提示</h4></div>
     <ul>
       <li>空间内容的获取基于 QQ 空间的<strong>互动列表</strong>来获取。没有被点赞或评论过的动态无法被恢复。</li>
+      <li>历史或互动接口中途失败时，任务会标记为<strong>部分完成</strong>，不会误报“已完成”；稍后点击<strong>继续归档</strong>即可从保存的断点重试。</li>
       <li>出现<strong>频繁提示</strong>时建议换个时间再继续。程序支持<strong>断点续传</strong>，可以接着上次的进度继续归档。</li>
       <li>归档过程中<strong>不要切换 QQ 客户端账号</strong>，否则可能有冻结风险。</li>
     </ul>

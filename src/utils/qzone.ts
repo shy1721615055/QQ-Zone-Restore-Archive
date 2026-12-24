@@ -14,7 +14,7 @@ export function fetchMoreFeeds(attachInfo: string) {
   return invoke<FeedPage>("fetch_more_feeds", { attachInfo });
 }
 
-export type ArchiveStatus = "idle" | "running" | "completed" | "cancelled" | "limited" | "error";
+export type ArchiveStatus = "idle" | "running" | "completed" | "partial" | "cancelled" | "limited" | "error";
 export interface ArchiveProgress { status: ArchiveStatus; pages: number; fetched: number; saved: number; skipped: number; message: string; retryAt?: number; }
 export interface ArchiveSkipItem {
   id: number; pageNumber: number; cursorOffset: number; offsetAdvance: number; baseTime: number;

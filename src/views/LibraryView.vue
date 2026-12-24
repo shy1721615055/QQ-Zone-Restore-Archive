@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { storeToRefs } from "pinia";
 import Button from "primevue/button";
 import InputText from "primevue/inputtext";
 import Paginator, { type PageState } from "primevue/paginator";
 import Select from "primevue/select";
+import { useAuthStore } from "../stores/auth";
 import { loadRemoteImageBlob } from "../utils/archiveImage";
 import {
   listQzoneLibrary,
@@ -17,6 +19,8 @@ import {
 
 const route = useRoute();
 const router = useRouter();
+const authStore = useAuthStore();
+const { loggedIn } = storeToRefs(authStore);
 const items = ref<LibraryItem[]>([]);
 const page = ref<LibraryPage>();
 const years = ref<number[]>([]);
@@ -73,6 +77,11 @@ async function loadCover(item: LibraryItem) {
 }
 async function load() {
   const sequence = ++loadSequence;
+  if (!loggedIn.value) {
+    items.value = []; page.value = undefined; years.value = []; error.value = ""; releaseImages();
+    loading.value = false;
+    return;
+  }
   loading.value = true;
   error.value = "";
   releaseImages();
@@ -94,7 +103,7 @@ async function load() {
   }
 }
 async function sync() {
-  if (syncing.value) return;
+  if (!loggedIn.value || syncing.value) return;
   syncing.value = true;
   error.value = "";
   notice.value = "";
@@ -119,7 +128,7 @@ async function openMedia(item: LibraryItem) {
 }
 function changePage(event: PageState) { first.value = event.first; pageSize.value = event.rows; void load(); }
 
-onMounted(load);
+watch(loggedIn, () => void load(), { immediate: true });
 watch(() => [route.name, route.params.albumId], () => { first.value = 0; selectedYear.value = 0; query.value = ""; void load(); });
 watch(selectedYear, () => { first.value = 0; void load(); });
 watch(query, () => {
@@ -186,8 +195,8 @@ onBeforeUnmount(() => { if (searchTimer) clearTimeout(searchTimer); releaseImage
       </article>
     </section>
     <section v-else class="library-empty surface-card">
-      <span><i :class="moduleInfo.icon" /></span><h2>{{ loading ? "正在读取本地归档" : "还没有保存内容" }}</h2>
-      <p>{{ loading ? "请稍候…" : `点击“${moduleInfo.action}”从 QQ 空间分页读取；已有归档不会因接口暂时失败而被清空。` }}</p>
+      <span><i :class="moduleInfo.icon" /></span><h2>{{ !loggedIn ? "请先登录 QQ 空间" : loading ? "正在读取本地归档" : "还没有保存内容" }}</h2>
+      <p>{{ !loggedIn ? "登录后会显示当前 QQ 号已归档的内容。" : loading ? "请稍候…" : `点击“${moduleInfo.action}”从 QQ 空间分页读取；已有归档不会因接口暂时失败而被清空。` }}</p>
     </section>
     <Paginator v-if="(page?.total || 0) > pageSize" class="archive-paginator" :first="first" :rows="pageSize" :total-records="page?.total || 0" :rows-per-page-options="[12,24,48,96]" @page="changePage" />
   </div>

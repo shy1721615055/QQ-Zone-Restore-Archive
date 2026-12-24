@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { platform } from "@tauri-apps/plugin-os";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
+import { storeToRefs } from "pinia";
 import Button from "primevue/button";
 import Checkbox from "primevue/checkbox";
 import Dialog from "primevue/dialog";
@@ -11,10 +12,13 @@ import InputText from "primevue/inputtext";
 import Paginator, { type PageState } from "primevue/paginator";
 import Select from "primevue/select";
 import QzoneText from "../components/QzoneText.vue";
-import { loadRemoteImageBlob } from "../utils/archiveImage";
+import { useAuthStore } from "../stores/auth";
+import { imageErrorLabel, isUnavailableImageError, loadRemoteImageBlob } from "../utils/archiveImage";
 import { clearArchivedFeeds, countArchivedFeeds, deleteArchivedFeeds, exportArchivedHtml, listArchivedFeeds, listArchiveYears, loadArchivedImage, loadArchivedVideo, type ArchiveCategory, type ArchiveItem } from "../utils/qzone";
 
 type DeleteAction = "selected" | "all";
+const authStore = useAuthStore();
+const { loggedIn } = storeToRefs(authStore);
 const records = ref<ArchiveItem[]>([]);
 const query = ref("");
 const loading = ref(false);
@@ -88,6 +92,11 @@ const likeTitle = (like: ArchiveItem["likes"][number]) => [
 
 async function load() {
   const sequence = ++loadSequence;
+  if (!loggedIn.value) {
+    records.value = []; totalRecords.value = 0; years.value = []; selectedIds.value = []; error.value = "";
+    loading.value = false;
+    return;
+  }
   releaseVideos();
   loading.value = true; error.value = "";
   try {
@@ -158,11 +167,15 @@ async function loadArchiveImage(url: string, dynamicId?: number, pictureIndex?: 
         imageSources[url] = convertFileSrc(await loadArchivedImage(dynamicId, pictureIndex));
         return;
       } catch (reason) {
+        if (isUnavailableImageError(reason)) {
+          imageErrors[url] = imageErrorLabel(reason);
+          return;
+        }
         console.warn("本地图片归档加载失败，改用原始地址", reason);
       }
     }
     await loadRemoteArchiveImage(url);
-  } catch (reason) { imageErrors[url] = String(reason); console.error("归档图片加载失败", reason); }
+  } catch (reason) { imageErrors[url] = imageErrorLabel(reason); console.warn("归档图片加载失败", reason); }
   finally { imageLoading[url] = false; }
 }
 async function loadRemoteArchiveImage(url: string) {
@@ -180,7 +193,7 @@ async function handleArchiveImageError(url: string) {
   imageFallbackAttempted[url] = true;
   imageLoading[url] = true;
   try { await loadRemoteArchiveImage(url); }
-  catch (reason) { imageErrors[url] = String(reason); }
+  catch (reason) { imageErrors[url] = imageErrorLabel(reason); }
   finally { imageLoading[url] = false; }
 }
 function imageExtension(url: string) {
@@ -290,7 +303,10 @@ async function confirmDelete() {
   } catch (reason) { error.value = String(reason); }
   finally { deleting.value = false; }
 }
-onMounted(load);
+watch(loggedIn, (active) => {
+  if (!active) { first.value = 0; query.value = ""; selectedYear.value = 0; }
+  void load();
+}, { immediate: true });
 watch(category, () => { first.value = 0; query.value = ""; selectedYear.value = 0; void load(); });
 watch([selectedYear, descending], () => { first.value = 0; void load(); });
 watch(query, () => {
@@ -345,7 +361,7 @@ onBeforeUnmount(() => { if (searchTimer) clearTimeout(searchTimer); clearLongPre
       <div class="archive-card-body">
         <header class="archive-dynamic-header"><span class="archive-avatar archive-publisher-avatar"><img v-if="item.authorUin" :src="avatarUrl(item.authorUin)" loading="lazy" referrerpolicy="no-referrer" /><i v-else class="pi pi-user" /></span><div class="archive-publisher"><strong>{{ item.authorName || "我" }}</strong><span><span v-if="item.authorUin">QQ {{ item.authorUin }}</span><span>{{ formatTime(item.publishedAt) }}</span></span></div></header>
         <p class="archive-dynamic-content"><QzoneText :value="item.content" /></p>
-        <div v-if="item.pictureUrls.length" class="archive-picture-grid" :class="`pictures-${Math.min(item.pictureUrls.length, 4)}`"><template v-for="(url, pictureIndex) in item.pictureUrls.slice(0, 4)" :key="url"><button v-if="imageSources[url]" type="button" class="archive-picture-button" :aria-label="`查看动态图片 ${pictureIndex + 1}`" @click="openImagePreview(imageSources[url], url, item.cellId, pictureIndex)"><img :src="imageSources[url]" :alt="`动态图片 ${pictureIndex + 1}`" @error="handleArchiveImageError(url)" /></button><div v-else class="archive-image-loading" :data-archive-image="url" :data-dynamic-id="item.id" :data-picture-index="pictureIndex"><i class="pi pi-image" /><button v-if="imageErrors[url]" type="button" class="archive-image-retry" :title="imageErrors[url]" @click.stop="loadArchiveImage(url, item.id, pictureIndex)">加载失败，重试</button><span v-else>{{ imageLoading[url] ? "正在尝试多个图片地址" : "等待加载" }}</span></div></template><span v-if="item.pictureUrls.length > 4" class="picture-more">+{{ item.pictureUrls.length - 4 }}</span></div>
+        <div v-if="item.pictureUrls.length" class="archive-picture-grid" :class="`pictures-${Math.min(item.pictureUrls.length, 4)}`"><template v-for="(url, pictureIndex) in item.pictureUrls.slice(0, 4)" :key="url"><button v-if="imageSources[url]" type="button" class="archive-picture-button" :aria-label="`查看动态图片 ${pictureIndex + 1}`" @click="openImagePreview(imageSources[url], url, item.cellId, pictureIndex)"><img :src="imageSources[url]" :alt="`动态图片 ${pictureIndex + 1}`" @error="handleArchiveImageError(url)" /></button><div v-else class="archive-image-loading" :data-archive-image="url" :data-dynamic-id="item.id" :data-picture-index="pictureIndex"><i class="pi pi-image" /><button v-if="imageErrors[url]" type="button" class="archive-image-retry" :title="imageErrors[url]" :disabled="imageErrors[url] === '原图已失效'" @click.stop="loadArchiveImage(url, item.id, pictureIndex)">{{ imageErrors[url] }}</button><span v-else>{{ imageLoading[url] ? "正在尝试多个图片地址" : "等待加载" }}</span></div></template><span v-if="item.pictureUrls.length > 4" class="picture-more">+{{ item.pictureUrls.length - 4 }}</span></div>
         <video v-if="videoSources[item.id]" :id="`archive-video-${item.id}`" class="archive-video" :src="videoSources[item.id]" controls preload="metadata" playsinline />
         <div v-else-if="item.videoUrl" class="archive-video-cover" :class="{ 'is-loading': videoLoading[item.id] }" :data-archive-image="item.videoCoverUrl || undefined" role="button" tabindex="0" @click="loadVideo(item)" @keydown.enter="loadVideo(item)">
           <img v-if="item.videoCoverUrl && imageSources[item.videoCoverUrl]" :src="imageSources[item.videoCoverUrl]" @error="handleArchiveImageError(item.videoCoverUrl)" />
@@ -379,7 +395,7 @@ onBeforeUnmount(() => { if (searchTimer) clearTimeout(searchTimer); clearLongPre
       </div>
     </article>
   </section>
-  <section v-else class="surface-card empty-state page-empty"><span><i class="pi pi-folder-open" /></span><h2>{{ query ? "没有匹配的记录" : `暂无${categoryLabel}` }}</h2><p>{{ query ? "尝试更换搜索关键词。" : "请先前往任务页执行归档。" }}</p></section>
+  <section v-else class="surface-card empty-state page-empty"><span><i class="pi pi-folder-open" /></span><h2>{{ !loggedIn ? "请先登录 QQ 空间" : query ? "没有匹配的记录" : `暂无${categoryLabel}` }}</h2><p>{{ !loggedIn ? "登录后会显示当前 QQ 号已归档的记录。" : query ? "尝试更换搜索关键词。" : "请先前往任务页执行归档。" }}</p></section>
   <Paginator v-if="totalRecords > pageSize" class="archive-paginator" :first="first" :rows="pageSize" :total-records="totalRecords" :rows-per-page-options="[10, 20, 30, 50]" template="FirstPageLink PrevPageLink PageLinks NextPageLink LastPageLink RowsPerPageDropdown CurrentPageReport" current-page-report-template="{first} - {last} / 共 {totalRecords} 条" @page="changePage" />
 
   <Dialog v-model:visible="confirmVisible" modal :closable="!deleting" :draggable="false" class="delete-dialog" :header="confirmTitle">

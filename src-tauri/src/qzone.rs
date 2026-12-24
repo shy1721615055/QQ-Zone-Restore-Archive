@@ -1840,7 +1840,7 @@ fn trailing_qq_number(value: &str) -> Option<String> {
     (!digits.is_empty()).then_some(digits)
 }
 
-fn current_utc_year() -> i32 {
+pub(crate) fn current_utc_year() -> i32 {
     let mut days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1858,7 +1858,7 @@ fn current_utc_year() -> i32 {
     }
 }
 
-fn history_date_to_timestamp(
+pub(crate) fn history_date_to_timestamp(
     year: i32,
     month: u32,
     day: u32,
@@ -2168,28 +2168,41 @@ pub(crate) fn mood_cell_id_published_at(
     Some(published_at)
 }
 
-fn history_original_content(content: &str, owner_name: Option<&str>) -> Option<String> {
+fn trim_history_separator(value: &str) -> &str {
+    value.trim_start_matches(|character: char| {
+        character.is_whitespace() || matches!(character, ':' | '：' | '，' | ',' | '。' | '·' | '-')
+    })
+}
+
+fn history_original_content(
+    content: &str,
+    owner_name: Option<&str>,
+    owned_moment: bool,
+) -> Option<String> {
     let mut content = content.trim().to_owned();
-    let owner_name = owner_name.map(str::trim).filter(|name| !name.is_empty())?;
-    if !content.starts_with(owner_name) {
+    let owner_name = owner_name.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(owner_name) = owner_name.filter(|name| content.starts_with(name)) {
+        content = trim_history_separator(&content[owner_name.len()..]).to_owned();
+    } else if owned_moment {
+        // The canonical mood URL proves this card belongs to the current
+        // account. The visible prefix can be an old nickname, so remove only
+        // the label up to the first colon instead of dropping the whole post.
+        if let Some((index, separator)) = content
+            .char_indices()
+            .find(|(_, character)| matches!(character, ':' | '：'))
+        {
+            let prefix = content[..index].trim();
+            if !prefix.is_empty() && prefix.chars().count() <= 64 {
+                content =
+                    trim_history_separator(&content[index + separator.len_utf8()..]).to_owned();
+            }
+        }
+    } else {
         return None;
     }
-    content = content[owner_name.len()..]
-        .trim_start_matches(|character: char| {
-            character.is_whitespace()
-                || matches!(character, ':' | '：' | '，' | ',' | '。' | '·' | '-')
-        })
-        .trim()
-        .to_owned();
     for marker in ["的主页", "的说说"] {
         if let Some(rest) = content.strip_prefix(marker) {
-            content = rest
-                .trim_start_matches(|character: char| {
-                    character.is_whitespace()
-                        || matches!(character, ':' | '：' | '，' | ',' | '。' | '·' | '-')
-                })
-                .trim()
-                .to_owned();
+            content = trim_history_separator(rest).to_owned();
         }
     }
     (!content.is_empty()).then_some(content)
@@ -2275,8 +2288,13 @@ fn history_html_as_feeds(
                         .find(|name| !name.is_empty())
                 })
                 .unwrap_or_else(|| actor_uin.clone());
+            let owned_cell_id = history_mood_cell_id(card_body, owner_uin);
             let (_, content_markup) = history_element(card_body, "p", "txt-box-title")?;
-            let content = history_original_content(&history_plain_text(&content_markup), owner_name)?;
+            let content = history_original_content(
+                &history_plain_text(&content_markup),
+                owner_name,
+                owned_cell_id.is_some(),
+            )?;
             let guestbook_content = is_guestbook.then(|| history_guestbook_content(&content));
             let time_node = history_element(card_body, "div", "info-detail");
             let time_text = time_node
@@ -2298,7 +2316,7 @@ fn history_html_as_feeds(
             let cell_id = if is_guestbook {
                 format!("history-guestbook:{stable_id}")
             } else {
-                history_mood_cell_id(card_body, owner_uin).unwrap_or_else(|| {
+                owned_cell_id.unwrap_or_else(|| {
                     format!(
                         "history-v2:{:016x}",
                         history_record_hash(&[owner_uin, &content, &joined_media])
@@ -2376,6 +2394,17 @@ pub(crate) async fn fetch_history_messages(
     count: u32,
     owner_name: Option<&str>,
 ) -> Result<HistoryMessagePage, String> {
+    fetch_history_messages_in_range(state, 0, 0, offset, count, owner_name).await
+}
+
+pub(crate) async fn fetch_history_messages_in_range(
+    state: &QLoginState,
+    begin_time: i64,
+    end_time: i64,
+    offset: u32,
+    count: u32,
+    owner_name: Option<&str>,
+) -> Result<HistoryMessagePage, String> {
     let auth = state.qzone_auth().await?;
     // The endpoint accepts a larger count while probing, but in live responses
     // it can return an empty body for count=100. Thirty is the largest window
@@ -2383,8 +2412,8 @@ pub(crate) async fn fetch_history_messages(
     let count = count.clamp(1, 30);
     let query = vec![
         ("uin", auth.uin.clone()),
-        ("begin_time", "0".into()),
-        ("end_time", "0".into()),
+        ("begin_time", begin_time.to_string()),
+        ("end_time", end_time.to_string()),
         ("getappnotification", "1".into()),
         ("getnotifi", "1".into()),
         ("has_get_key", "0".into()),
@@ -2443,14 +2472,6 @@ pub(crate) async fn fetch_history_messages(
                     let html = decode_history_html(&body)?;
                     let (record_count, feeds) =
                         history_html_as_feeds(&html, &auth.uin, owner_name, offset);
-                    if record_count > 0
-                        && owner_name.map(str::trim).is_none_or(|name| name.is_empty())
-                    {
-                        return Err(
-                            "历史消息包含记录，但无法确认本人昵称；为避免错配正文，本页未写入"
-                                .into(),
-                        );
-                    }
                     return Ok(HistoryMessagePage {
                         record_count,
                         feeds,
@@ -3117,6 +3138,21 @@ mod tests {
         let (_, feeds) = history_html_as_feeds(&html, "1927686067", Some("小苏"), 0);
         assert_eq!(feeds[0]["comm"]["time"], 1_574_686_344_i64);
         assert_eq!(feeds[0]["original"]["cell_comm"]["time"], 1_532_532_194_i64);
+    }
+
+    #[test]
+    fn keeps_deleted_history_content_when_owner_nickname_changed() {
+        let html = r#"<li class="f-single f-s-s" data-key="fct_20001_217_3_1400000000_1_1"><a class="f-name q_namecard" link="nameCard_20001">好友</a><a href="//user.qzone.qq.com/10001/mood/b327e672e295585b4ceb0500">查看说说</a><div class="info-detail" data-time="1400000000">2014年5月13日 20:53</div><p class="txt-box-title">旧昵称：2014年的正文</p></li>"#;
+        let (_, feeds) = history_html_as_feeds(html, "10001", Some("现在的昵称"), 0);
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(
+            feeds[0]["original"]["cell_summary"]["summary"],
+            "2014年的正文"
+        );
+        assert_eq!(
+            feeds[0]["original"]["cell_id"]["cellid"],
+            "b327e672e295585b4ceb0500"
+        );
     }
 
     #[test]

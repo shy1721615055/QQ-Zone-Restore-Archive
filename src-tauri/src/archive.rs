@@ -9,12 +9,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{params, Connection};
-use serde::Serialize;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Manager;
 
-use crate::{qlogin::QLoginState, qzone};
+use crate::{
+    qlogin::{QLoginState, QzoneAuth},
+    qzone,
+};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,10 +45,48 @@ impl Default for ArchiveProgress {
     }
 }
 
+impl ArchiveProgress {
+    pub(crate) fn status(&self) -> &str {
+        self.status
+    }
+
+    pub(crate) fn retry_timestamp(&self) -> Option<i64> {
+        self.retry_at
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveActivitySnapshot {
+    feeds: i64,
+    checkpoint_count: i64,
+    checkpoint_pages: i64,
+    checkpoint_fetched: i64,
+    checkpoint_saved: i64,
+    scan_state: String,
+    history_scan_complete: bool,
+    skip_count: i64,
+    unresolved_skips: i64,
+}
+
+impl ArchiveActivitySnapshot {
+    pub(crate) fn changed_since(&self, before: &Self) -> bool {
+        self != before
+    }
+
+    pub(crate) fn can_resume_interactions_only(&self) -> bool {
+        self.history_scan_complete && self.unresolved_skips > 0
+    }
+
+    pub(crate) fn has_checkpoint(&self) -> bool {
+        self.checkpoint_count > 0
+    }
+}
+
 pub struct ArchiveState {
     progress: Mutex<ArchiveProgress>,
     cancel: AtomicBool,
     image_downloads: tokio::sync::Semaphore,
+    image_prefetch_running: AtomicBool,
 }
 
 impl ArchiveState {
@@ -54,6 +95,7 @@ impl ArchiveState {
             progress: Mutex::new(ArchiveProgress::default()),
             cancel: AtomicBool::new(false),
             image_downloads: tokio::sync::Semaphore::new(4),
+            image_prefetch_running: AtomicBool::new(false),
         }
     }
 }
@@ -401,6 +443,27 @@ fn open_database(app: &tauri::AppHandle) -> Result<Connection, String> {
            last_error TEXT,
            synced_at INTEGER NOT NULL DEFAULT 0,
            PRIMARY KEY(owner_uin,module,scope_key)
+         );
+         CREATE TABLE IF NOT EXISTS archive_history_scan_state (
+           owner_uin TEXT PRIMARY KEY,
+           signature TEXT NOT NULL,
+           stage TEXT NOT NULL,
+           cursor INTEGER NOT NULL DEFAULT 0,
+           sub_cursor INTEGER NOT NULL DEFAULT 0,
+           empty_positions INTEGER NOT NULL DEFAULT 0,
+           last_nonempty_offset INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS archive_image_cache (
+           owner_uin TEXT NOT NULL,
+           dynamic_id INTEGER NOT NULL,
+           picture_index INTEGER NOT NULL,
+           status TEXT NOT NULL,
+           last_error TEXT,
+           attempt_count INTEGER NOT NULL DEFAULT 0,
+           last_attempt_at INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL,
+           PRIMARY KEY(owner_uin,dynamic_id,picture_index)
          );",
         )
         .map_err(|error| format!("初始化归档数据库失败：{error}"))?;
@@ -435,6 +498,67 @@ fn open_database(app: &tauri::AppHandle) -> Result<Connection, String> {
     migrate_history_guestbook_records(&mut connection)?;
     migrate_library_guestbook_timestamps(&mut connection)?;
     Ok(connection)
+}
+
+pub(crate) fn archive_activity_snapshot(
+    app: &tauri::AppHandle,
+) -> Result<ArchiveActivitySnapshot, String> {
+    let connection = open_database(app)?;
+    let feeds = connection
+        .query_row("SELECT COUNT(*) FROM archive_feeds", [], |row| row.get(0))
+        .map_err(|error| format!("读取归档记录进度失败：{error}"))?;
+    let (checkpoint_count, checkpoint_pages, checkpoint_fetched, checkpoint_saved) = connection
+        .query_row(
+            "SELECT COUNT(*),COALESCE(SUM(pages),0),COALESCE(SUM(fetched),0),COALESCE(SUM(saved),0)
+             FROM archive_checkpoints",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|error| format!("读取归档分页进度失败：{error}"))?;
+    let scan_state = connection
+        .query_row(
+            "SELECT COALESCE(GROUP_CONCAT(
+                owner_uin || ':' || signature || ':' || stage || ':' || cursor || ':' ||
+                sub_cursor || ':' || empty_positions || ':' || last_nonempty_offset,
+                '|'
+             ),'')
+             FROM (
+                SELECT owner_uin,signature,stage,cursor,sub_cursor,empty_positions,last_nonempty_offset
+                FROM archive_history_scan_state ORDER BY owner_uin
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("读取历史扫描进度失败：{error}"))?;
+    let history_scan_complete = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_history_scan_state)
+                    AND NOT EXISTS(
+                        SELECT 1 FROM archive_history_scan_state WHERE stage!='complete'
+                    )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("读取历史扫描完成状态失败：{error}"))?;
+    let (skip_count, unresolved_skips) = connection
+        .query_row(
+            "SELECT COUNT(*),COALESCE(SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END),0)
+             FROM archive_skips",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("读取异常位置进度失败：{error}"))?;
+    Ok(ArchiveActivitySnapshot {
+        feeds,
+        checkpoint_count,
+        checkpoint_pages,
+        checkpoint_fetched,
+        checkpoint_saved,
+        scan_state,
+        history_scan_complete,
+        skip_count,
+        unresolved_skips,
+    })
 }
 
 fn migrate_library_guestbook_timestamps(connection: &mut Connection) -> Result<(), String> {
@@ -1091,7 +1215,6 @@ fn save_page(
     owner_uin: &str,
     feeds: &[Value],
     next_cursor: Option<&str>,
-    reset_checkpoint_stats: bool,
 ) -> Result<u64, String> {
     let mut connection = open_database(app)?;
     let transaction = connection
@@ -1099,22 +1222,13 @@ fn save_page(
         .map_err(|error| format!("无法开始数据库事务：{error}"))?;
     let saved = save_feed_rows(&transaction, owner_uin, feeds)?;
     if let Some(cursor) = next_cursor {
-        if reset_checkpoint_stats {
-            transaction.execute(
-                "INSERT INTO archive_checkpoints(owner_uin,attach_info,pages,fetched,saved,updated_at) VALUES (?1,?2,1,?3,?4,?5)
-                 ON CONFLICT(owner_uin) DO UPDATE SET attach_info=excluded.attach_info,
-                  pages=1,fetched=excluded.fetched,saved=excluded.saved,updated_at=excluded.updated_at",
-                params![owner_uin, cursor, feeds.len() as u64, saved, now()],
-            ).map_err(|error| format!("重置归档续传位置失败：{error}"))?;
-        } else {
-            transaction.execute(
-                "INSERT INTO archive_checkpoints(owner_uin,attach_info,pages,fetched,saved,updated_at) VALUES (?1,?2,1,?3,?4,?5)
-                 ON CONFLICT(owner_uin) DO UPDATE SET attach_info=excluded.attach_info,
-                  pages=archive_checkpoints.pages+1,fetched=archive_checkpoints.fetched+excluded.fetched,
-                  saved=archive_checkpoints.saved+excluded.saved,updated_at=excluded.updated_at",
-                params![owner_uin, cursor, feeds.len() as u64, saved, now()],
-            ).map_err(|error| format!("保存归档续传位置失败：{error}"))?;
-        }
+        transaction.execute(
+            "INSERT INTO archive_checkpoints(owner_uin,attach_info,pages,fetched,saved,updated_at) VALUES (?1,?2,1,?3,?4,?5)
+             ON CONFLICT(owner_uin) DO UPDATE SET attach_info=excluded.attach_info,
+              pages=archive_checkpoints.pages+1,fetched=archive_checkpoints.fetched+excluded.fetched,
+              saved=archive_checkpoints.saved+excluded.saved,updated_at=excluded.updated_at",
+            params![owner_uin, cursor, feeds.len() as u64, saved, now()],
+        ).map_err(|error| format!("保存归档续传位置失败：{error}"))?;
     } else {
         transaction
             .execute(
@@ -1442,6 +1556,23 @@ fn checkpoint_is_stale(checkpoint: &ArchiveCheckpoint, current: i64) -> bool {
     current.saturating_sub(checkpoint.updated_at) >= ARCHIVE_CURSOR_MAX_AGE_SECONDS
 }
 
+fn refresh_feed_cursor(cursor: &str, current: i64) -> String {
+    let value = current.to_string();
+    let mut refreshed = cursor.to_owned();
+    for pattern in [
+        r"(?i)(lastrefreshtime(?:=|%3D))\d{9,13}",
+        r"(?i)(refresh(?:%5F|_)id(?:=|%3D))\d{9,13}",
+    ] {
+        let regex = regex::Regex::new(pattern).expect("fixed cursor refresh pattern");
+        refreshed = regex
+            .replace_all(&refreshed, |caps: &regex::Captures| {
+                format!("{}{}", &caps[1], value)
+            })
+            .into_owned();
+    }
+    refreshed
+}
+
 fn reserve_archive_page(app: &tauri::AppHandle, owner_uin: &str) -> Result<Option<i64>, String> {
     let connection = open_database(app)?;
     let current = now();
@@ -1717,65 +1848,114 @@ fn existing_archived_image(image_dir: &std::path::Path, file_stem: &str) -> Opti
         })
 }
 
-#[tauri::command]
-pub async fn load_archived_image(
-    app: tauri::AppHandle,
-    login: tauri::State<'_, QLoginState>,
-    state: tauri::State<'_, ArchiveState>,
-    id: i64,
-    picture_index: usize,
-) -> Result<String, String> {
-    let auth = login.qzone_auth().await?;
-    let image_dir = app
+const IMAGE_REQUEST_PROFILES: &[(bool, Option<&str>)] = &[
+    (false, Some("https://h5.qzone.qq.com/")),
+    (true, Some("https://h5.qzone.qq.com/")),
+    (true, Some("https://user.qzone.qq.com/")),
+];
+const IMAGE_CACHE_RETRY_SECONDS: i64 = 6 * 60 * 60;
+
+fn image_cache_directory(app: &tauri::AppHandle, owner_uin: &str) -> Result<PathBuf, String> {
+    let directory = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("无法获取图片归档目录：{error}"))?
         .join("images")
-        .join(&auth.uin);
-    fs::create_dir_all(&image_dir).map_err(|error| format!("无法创建图片归档目录：{error}"))?;
-    let file_stem = format!("{id}-{picture_index}");
-    if let Some(path) = existing_archived_image(&image_dir, &file_stem) {
-        return Ok(path.to_string_lossy().into_owned());
-    }
+        .join(owner_uin);
+    fs::create_dir_all(&directory).map_err(|error| format!("无法创建图片归档目录：{error}"))?;
+    Ok(directory)
+}
 
-    let pictures_json = {
-        let connection = open_database(&app)?;
-        connection
-            .query_row(
-                "SELECT pictures_json FROM archive_dynamics WHERE id=?1 AND owner_uin=?2",
-                params![id, auth.uin],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => "当前账号中不存在这条图片归档".into(),
-                _ => format!("读取图片归档失败：{error}"),
-            })?
+fn image_error_is_unavailable(error: &str) -> bool {
+    [
+        "图片不存在占位图",
+        "原图已不存在",
+        "HTTP 403",
+        "HTTP 404",
+        "没有保存可用",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+fn image_cache_status_for_error(error: &str) -> &'static str {
+    if image_error_is_unavailable(error) {
+        "unavailable"
+    } else {
+        "error"
+    }
+}
+
+fn image_download_error(last_error: &str) -> String {
+    if last_error.contains("图片不存在占位图") {
+        "QQ 原图已不存在或已失效".into()
+    } else if last_error == "HTTP 403" || last_error == "HTTP 404" {
+        format!("QQ 原图无权访问或已失效（{last_error}）")
+    } else {
+        format!("所有 QQ 图片地址均加载失败：{last_error}")
+    }
+}
+
+fn record_image_cache_result(
+    app: &tauri::AppHandle,
+    owner_uin: &str,
+    dynamic_id: i64,
+    picture_index: usize,
+    result: &Result<PathBuf, String>,
+) {
+    let status = match result {
+        Ok(_) => "cached",
+        Err(error) => image_cache_status_for_error(error),
     };
-    let candidates = picture_url_candidates(pictures_json)
-        .into_iter()
-        .nth(picture_index)
-        .ok_or("该图片没有保存可用的 QQ 地址")?;
+    let last_error = result.as_ref().err().map(String::as_str);
+    let write_result = open_database(app).and_then(|connection| {
+        connection
+            .execute(
+                "INSERT INTO archive_image_cache
+                 (owner_uin,dynamic_id,picture_index,status,last_error,attempt_count,last_attempt_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,1,?6,?6)
+                 ON CONFLICT(owner_uin,dynamic_id,picture_index) DO UPDATE SET
+                  status=excluded.status,last_error=excluded.last_error,
+                  attempt_count=archive_image_cache.attempt_count+1,
+                  last_attempt_at=excluded.last_attempt_at,updated_at=excluded.updated_at",
+                params![
+                    owner_uin,
+                    dynamic_id,
+                    picture_index as i64,
+                    status,
+                    last_error,
+                    now()
+                ],
+            )
+            .map(|_| ())
+            .map_err(|error| format!("保存图片缓存状态失败：{error}"))
+    });
+    if let Err(error) = write_result {
+        eprintln!("{error}");
+    }
+}
+
+async fn download_archived_image(
+    client: &reqwest::Client,
+    state: &ArchiveState,
+    auth: &QzoneAuth,
+    image_dir: &std::path::Path,
+    file_stem: &str,
+    candidates: Vec<String>,
+) -> Result<PathBuf, String> {
     let _permit = state
         .image_downloads
         .acquire()
         .await
         .map_err(|_| "图片下载队列已关闭")?;
-    if let Some(path) = existing_archived_image(&image_dir, &file_stem) {
-        return Ok(path.to_string_lossy().into_owned());
+    if let Some(path) = existing_archived_image(image_dir, file_stem) {
+        return Ok(path);
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|error| format!("创建图片请求客户端失败：{error}"))?;
     let mut last_error = String::new();
-    for url in candidates {
-        for (with_cookie, with_referer) in
-            [(true, true), (true, false), (false, true), (false, false)]
-        {
+    for (with_cookie, referer) in IMAGE_REQUEST_PROFILES {
+        for url in &candidates {
             let mut request = client
-                .get(&url)
+                .get(url)
                 .header(reqwest::header::USER_AGENT, &auth.user_agent)
                 .header(
                     reqwest::header::ACCEPT,
@@ -1785,11 +1965,11 @@ pub async fn load_archived_image(
                     reqwest::header::ACCEPT_LANGUAGE,
                     "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6,zh-TW;q=0.5",
                 );
-            if with_cookie {
+            if *with_cookie {
                 request = request.header(reqwest::header::COOKIE, &auth.cookie_header);
             }
-            if with_referer {
-                request = request.header(reqwest::header::REFERER, "https://user.qzone.qq.com/");
+            if let Some(referer) = referer {
+                request = request.header(reqwest::header::REFERER, *referer);
             }
             match request.send().await {
                 Ok(response) if response.status().is_success() => {
@@ -1825,7 +2005,7 @@ pub async fn load_archived_image(
                                 }
                                 let _ = fs::remove_file(&temporary);
                             }
-                            return Ok(path.to_string_lossy().into_owned());
+                            return Ok(path);
                         }
                         Err(error) => last_error = format!("读取图片数据失败：{error}"),
                     }
@@ -1833,9 +2013,227 @@ pub async fn load_archived_image(
                 Ok(response) => last_error = format!("HTTP {}", response.status()),
                 Err(error) => last_error = format!("请求图片失败：{error}"),
             }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
     }
-    Err(format!("所有 QQ 图片地址均加载失败：{last_error}"))
+    Err(image_download_error(&last_error))
+}
+
+#[tauri::command]
+pub async fn load_archived_image(
+    app: tauri::AppHandle,
+    login: tauri::State<'_, QLoginState>,
+    state: tauri::State<'_, ArchiveState>,
+    id: i64,
+    picture_index: usize,
+) -> Result<String, String> {
+    let auth = login.qzone_auth().await?;
+    let image_dir = image_cache_directory(&app, &auth.uin)?;
+    let file_stem = format!("{id}-{picture_index}");
+    if let Some(path) = existing_archived_image(&image_dir, &file_stem) {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+
+    let pictures_json = {
+        let connection = open_database(&app)?;
+        connection
+            .query_row(
+                "SELECT pictures_json FROM archive_dynamics WHERE id=?1 AND owner_uin=?2",
+                params![id, auth.uin],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => "当前账号中不存在这条图片归档".into(),
+                _ => format!("读取图片归档失败：{error}"),
+            })?
+    };
+    let candidates = picture_url_candidates(pictures_json)
+        .into_iter()
+        .nth(picture_index)
+        .ok_or("该图片没有保存可用的 QQ 地址")?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|error| format!("创建图片请求客户端失败：{error}"))?;
+    let result =
+        download_archived_image(&client, &state, &auth, &image_dir, &file_stem, candidates).await;
+    record_image_cache_result(&app, &auth.uin, id, picture_index, &result);
+    result.map(|path| path.to_string_lossy().into_owned())
+}
+
+#[derive(Clone)]
+struct ImagePrefetchJob {
+    dynamic_id: i64,
+    picture_index: usize,
+    candidates: Vec<String>,
+}
+
+enum ImagePrefetchOutcome {
+    Cached,
+    Unavailable,
+    Retryable,
+}
+
+fn pending_image_jobs(
+    app: &tauri::AppHandle,
+    owner_uin: &str,
+    image_dir: &std::path::Path,
+) -> Result<Vec<ImagePrefetchJob>, String> {
+    let connection = open_database(app)?;
+    let mut cache_statement = connection
+        .prepare(
+            "SELECT dynamic_id,picture_index,status,last_attempt_at
+             FROM archive_image_cache WHERE owner_uin=?1",
+        )
+        .map_err(|error| format!("读取图片缓存状态失败：{error}"))?;
+    let cache_states = cache_statement
+        .query_map(params![owner_uin], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| format!("查询图片缓存状态失败：{error}"))?
+        .filter_map(Result::ok)
+        .map(|(dynamic_id, picture_index, status, last_attempt_at)| {
+            (
+                (dynamic_id, picture_index.max(0) as usize),
+                (status, last_attempt_at),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut statement = connection
+        .prepare(
+            "SELECT id,pictures_json FROM archive_dynamics
+             WHERE owner_uin=?1 AND pictures_json IS NOT NULL ORDER BY id",
+        )
+        .map_err(|error| format!("读取待缓存图片失败：{error}"))?;
+    let rows = statement
+        .query_map(params![owner_uin], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|error| format!("查询待缓存图片失败：{error}"))?;
+    let current = now();
+    let mut jobs = Vec::new();
+    for row in rows {
+        let (dynamic_id, pictures_json) =
+            row.map_err(|error| format!("解析待缓存图片失败：{error}"))?;
+        for (picture_index, candidates) in picture_url_candidates(pictures_json)
+            .into_iter()
+            .enumerate()
+        {
+            let file_stem = format!("{dynamic_id}-{picture_index}");
+            if existing_archived_image(image_dir, &file_stem).is_some() {
+                continue;
+            }
+            if let Some((status, last_attempt_at)) = cache_states.get(&(dynamic_id, picture_index))
+            {
+                if status == "unavailable"
+                    || (status == "error"
+                        && current.saturating_sub(*last_attempt_at) < IMAGE_CACHE_RETRY_SECONDS)
+                {
+                    continue;
+                }
+            }
+            jobs.push(ImagePrefetchJob {
+                dynamic_id,
+                picture_index,
+                candidates,
+            });
+        }
+    }
+    Ok(jobs)
+}
+
+async fn prefetch_available_images_inner(app: tauri::AppHandle) -> Result<(), String> {
+    let auth = app
+        .state::<QLoginState>()
+        .qzone_auth()
+        .await
+        .map_err(|error| format!("读取登录状态失败：{error}"))?;
+    let image_dir = image_cache_directory(&app, &auth.uin)?;
+    let jobs = pending_image_jobs(&app, &auth.uin, &image_dir)?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|error| format!("创建图片请求客户端失败：{error}"))?;
+    let mut cached = 0_u32;
+    let mut unavailable = 0_u32;
+    let mut retryable = 0_u32;
+    for chunk in jobs.chunks(4) {
+        let mut tasks = Vec::new();
+        for job in chunk.iter().cloned() {
+            let task_app = app.clone();
+            let task_auth = auth.clone();
+            let task_client = client.clone();
+            let task_dir = image_dir.clone();
+            tasks.push(tauri::async_runtime::spawn(async move {
+                let state = task_app.state::<ArchiveState>();
+                let file_stem = format!("{}-{}", job.dynamic_id, job.picture_index);
+                let result = download_archived_image(
+                    &task_client,
+                    &state,
+                    &task_auth,
+                    &task_dir,
+                    &file_stem,
+                    job.candidates,
+                )
+                .await;
+                record_image_cache_result(
+                    &task_app,
+                    &task_auth.uin,
+                    job.dynamic_id,
+                    job.picture_index,
+                    &result,
+                );
+                match &result {
+                    Ok(_) => ImagePrefetchOutcome::Cached,
+                    Err(error) if image_error_is_unavailable(error) => {
+                        ImagePrefetchOutcome::Unavailable
+                    }
+                    Err(_) => ImagePrefetchOutcome::Retryable,
+                }
+            }));
+        }
+        for task in tasks {
+            match task.await {
+                Ok(ImagePrefetchOutcome::Cached) => cached = cached.saturating_add(1),
+                Ok(ImagePrefetchOutcome::Unavailable) => {
+                    unavailable = unavailable.saturating_add(1)
+                }
+                Ok(ImagePrefetchOutcome::Retryable) => retryable = retryable.saturating_add(1),
+                Err(_) => retryable = retryable.saturating_add(1),
+            }
+        }
+    }
+    eprintln!(
+        "[QZONE IMAGE CACHE] 完成：新缓存 {cached} 张，原图不可用 {unavailable} 张，暂时失败 {retryable} 张"
+    );
+    Ok(())
+}
+
+pub(crate) async fn prefetch_available_images(app: tauri::AppHandle) -> Result<(), String> {
+    if app
+        .state::<ArchiveState>()
+        .image_prefetch_running
+        .swap(true, Ordering::AcqRel)
+    {
+        return Ok(());
+    }
+    let result = prefetch_available_images_inner(app.clone()).await;
+    app.state::<ArchiveState>()
+        .image_prefetch_running
+        .store(false, Ordering::Release);
+    result
 }
 
 fn video_urls(json: Option<String>) -> Vec<String> {
@@ -2065,7 +2463,7 @@ async fn fetch_after_skipped_cursor(
     for offset_advance in skip_probe_offsets(first_advance) {
         set_progress(archive, |progress| {
             progress.message =
-                format!("已记录异常位置，正在尝试从偏移 +{offset_advance} 恢复归档…");
+                format!("当前分页不可用，正在尝试从偏移 +{offset_advance} 寻找可恢复位置…");
         });
         if let Some(retry_at) = reserve_archive_page(app, owner_uin)? {
             return Err(format!("ARCHIVE_RATE_LIMIT:{retry_at}"));
@@ -2076,7 +2474,9 @@ async fn fetch_after_skipped_cursor(
                 best = Some((page, candidate, offset_advance));
                 break;
             }
-            Err(error) if qzone::feed_error_can_skip(&error) => {
+            Err(error)
+                if qzone::feed_error_can_skip(&error) || qzone::feed_error_is_transient(&error) =>
+            {
                 last_failed_advance = offset_advance;
                 last_error = Some(error);
                 tokio::time::sleep(std::time::Duration::from_millis(archive_page_delay_ms(
@@ -2084,15 +2484,12 @@ async fn fetch_after_skipped_cursor(
                 )))
                 .await;
             }
-            Err(error) if qzone::feed_error_is_transient(&error) => {
-                return Err(transient_archive_error(&error));
-            }
             Err(error) => return Err(error),
         }
     }
     let Some(mut best) = best else {
         return Err(format!(
-            "异常位置已保存到待重试列表，但向后探测至偏移 +{} 后仍无法取得下一页：{}",
+            "向后探测至偏移 +{} 后仍无法取得下一页：{}",
             ARCHIVE_SKIP_MAX_OFFSET_ADVANCE,
             concise_archive_error(last_error.as_deref().unwrap_or("未知接口错误"))
         ));
@@ -2115,11 +2512,10 @@ async fn fetch_after_skipped_cursor(
                 best = (page, candidate, offset_advance);
                 high = offset_advance.saturating_sub(1);
             }
-            Err(error) if qzone::feed_error_can_skip(&error) => {
+            Err(error)
+                if qzone::feed_error_can_skip(&error) || qzone::feed_error_is_transient(&error) =>
+            {
                 low = offset_advance.saturating_add(1);
-            }
-            Err(error) if qzone::feed_error_is_transient(&error) => {
-                return Err(transient_archive_error(&error));
             }
             Err(error) => return Err(error),
         }
@@ -2238,6 +2634,68 @@ struct HistorySyncSummary {
     saved: u64,
     estimated_end_offset: u32,
     deepest_probe_offset: u32,
+    scan_error: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryScanOptions {
+    max_offset: u32,
+}
+
+impl HistoryScanOptions {
+    pub(crate) fn full_default() -> Self {
+        Self {
+            max_offset: 200_000,
+        }
+    }
+
+    fn validate(self) -> Result<Self, String> {
+        const MIN_MAX_OFFSET: u32 = 6_000;
+        const MAX_MAX_OFFSET: u32 = 1_000_000;
+        if !(MIN_MAX_OFFSET..=MAX_MAX_OFFSET).contains(&self.max_offset) {
+            return Err(format!(
+                "历史扫描最大 offset 必须在 {MIN_MAX_OFFSET} 到 {MAX_MAX_OFFSET} 之间"
+            ));
+        }
+        Ok(self)
+    }
+
+    fn signature(&self) -> String {
+        format!("v3:{}", self.max_offset)
+    }
+}
+
+const HISTORY_SCAN_EARLIEST_YEAR: i32 = 2005;
+
+#[derive(Clone)]
+struct HistoryScanState {
+    signature: String,
+    stage: String,
+    cursor: u32,
+    sub_cursor: u32,
+    empty_positions: u32,
+    last_nonempty_offset: u32,
+}
+
+impl HistoryScanState {
+    fn initial(signature: String) -> Self {
+        Self {
+            signature,
+            stage: "unfiltered".into(),
+            cursor: 0,
+            sub_cursor: 0,
+            empty_positions: 0,
+            last_nonempty_offset: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HistoryScanWindow {
+    begin_time: i64,
+    end_time: i64,
+    label: String,
 }
 
 #[derive(Default)]
@@ -2282,7 +2740,7 @@ fn archive_quality_summary(
         .map_err(|error| format!("统计归档完整度失败：{error}"))
 }
 
-async fn sync_history_messages(
+async fn sync_history_messages_standard(
     app: &tauri::AppHandle,
     login: &QLoginState,
     archive: &ArchiveState,
@@ -2387,6 +2845,365 @@ async fn sync_history_messages(
     Ok(summary)
 }
 
+fn history_scan_windows(target_year: i32, current_year: i32) -> Vec<HistoryScanWindow> {
+    let mut windows = Vec::new();
+    for year in (target_year..=current_year).rev() {
+        windows.push(HistoryScanWindow {
+            begin_time: qzone::history_date_to_timestamp(year, 1, 1, 0, 0, 0),
+            end_time: qzone::history_date_to_timestamp(year, 6, 30, 23, 59, 59),
+            label: format!("{year} 年上半年"),
+        });
+        windows.push(HistoryScanWindow {
+            begin_time: qzone::history_date_to_timestamp(year, 7, 1, 0, 0, 0),
+            end_time: qzone::history_date_to_timestamp(year, 12, 31, 23, 59, 59),
+            label: format!("{year} 年下半年"),
+        });
+    }
+    windows
+}
+
+fn history_feed_time_in_range(feed: &Value, begin_time: i64, end_time: i64) -> bool {
+    feed.pointer("/comm/time")
+        .and_then(Value::as_i64)
+        .is_some_and(|time| time >= begin_time && time <= end_time)
+}
+
+fn load_history_scan_state(
+    app: &tauri::AppHandle,
+    owner_uin: &str,
+    signature: &str,
+) -> Result<Option<HistoryScanState>, String> {
+    let connection = open_database(app)?;
+    let saved = connection.query_row(
+        "SELECT signature,stage,cursor,sub_cursor,empty_positions,last_nonempty_offset
+         FROM archive_history_scan_state WHERE owner_uin=?1",
+        params![owner_uin],
+        |row| {
+            Ok(HistoryScanState {
+                signature: row.get(0)?,
+                stage: row.get(1)?,
+                cursor: row.get(2)?,
+                sub_cursor: row.get(3)?,
+                empty_positions: row.get(4)?,
+                last_nonempty_offset: row.get(5)?,
+            })
+        },
+    );
+    match saved {
+        Ok(state)
+            if state.signature == signature
+                && matches!(state.stage.as_str(), "windows" | "unfiltered" | "complete") =>
+        {
+            Ok(Some(state))
+        }
+        Ok(_) => {
+            connection
+                .execute(
+                    "DELETE FROM archive_history_scan_state WHERE owner_uin=?1",
+                    params![owner_uin],
+                )
+                .map_err(|error| format!("重置深度历史扫描进度失败：{error}"))?;
+            Ok(None)
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(format!("读取深度历史扫描进度失败：{error}")),
+    }
+}
+
+fn save_history_scan_state(
+    app: &tauri::AppHandle,
+    owner_uin: &str,
+    state: &HistoryScanState,
+) -> Result<(), String> {
+    let connection = open_database(app)?;
+    connection
+        .execute(
+            "INSERT INTO archive_history_scan_state
+             (owner_uin,signature,stage,cursor,sub_cursor,empty_positions,last_nonempty_offset,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(owner_uin) DO UPDATE SET
+              signature=excluded.signature,stage=excluded.stage,cursor=excluded.cursor,
+              sub_cursor=excluded.sub_cursor,empty_positions=excluded.empty_positions,
+              last_nonempty_offset=excluded.last_nonempty_offset,updated_at=excluded.updated_at",
+            params![
+                owner_uin,
+                state.signature,
+                state.stage,
+                state.cursor,
+                state.sub_cursor,
+                state.empty_positions,
+                state.last_nonempty_offset,
+                now(),
+            ],
+        )
+        .map_err(|error| format!("保存深度历史扫描进度失败：{error}"))?;
+    Ok(())
+}
+
+async fn fetch_history_page(
+    login: &QLoginState,
+    offset: u32,
+    owner_name: Option<&str>,
+    range: Option<(i64, i64)>,
+) -> Result<(qzone::HistoryMessagePage, u32), String> {
+    const PAGE_SIZE: u32 = 30;
+    const FALLBACK_PAGE_SIZE: u32 = 10;
+    let result = match range {
+        Some((begin_time, end_time)) => {
+            qzone::fetch_history_messages_in_range(
+                login, begin_time, end_time, offset, PAGE_SIZE, owner_name,
+            )
+            .await
+        }
+        None => qzone::fetch_history_messages(login, offset, PAGE_SIZE, owner_name).await,
+    };
+    match result {
+        Ok(page) => Ok((page, PAGE_SIZE)),
+        Err(primary_error) => match range {
+            Some((begin_time, end_time)) => qzone::fetch_history_messages_in_range(
+                login,
+                begin_time,
+                end_time,
+                offset,
+                FALLBACK_PAGE_SIZE,
+                owner_name,
+            )
+            .await
+            .map(|page| (page, FALLBACK_PAGE_SIZE))
+            .map_err(|fallback_error| {
+                format!(
+                    "历史 offset {offset} 的大、小窗口均读取失败：{primary_error}；{fallback_error}"
+                )
+            }),
+            None => qzone::fetch_history_messages(login, offset, FALLBACK_PAGE_SIZE, owner_name)
+                .await
+                .map(|page| (page, FALLBACK_PAGE_SIZE))
+                .map_err(|fallback_error| {
+                    format!(
+                    "历史 offset {offset} 的大、小窗口均读取失败：{primary_error}；{fallback_error}"
+                )
+                }),
+        },
+    }
+}
+
+async fn sync_history_messages(
+    app: &tauri::AppHandle,
+    login: &QLoginState,
+    archive: &ArchiveState,
+    owner_uin: &str,
+    owner_name: Option<&str>,
+    interval_ms: u64,
+    history_scan: Option<&HistoryScanOptions>,
+) -> Result<HistorySyncSummary, String> {
+    let Some(options) = history_scan else {
+        return sync_history_messages_standard(
+            app,
+            login,
+            archive,
+            owner_uin,
+            owner_name,
+            interval_ms,
+        )
+        .await;
+    };
+
+    let signature = options.signature();
+    let mut state = load_history_scan_state(app, owner_uin, &signature)?
+        .unwrap_or_else(|| HistoryScanState::initial(signature));
+    save_history_scan_state(app, owner_uin, &state)?;
+    let windows = history_scan_windows(HISTORY_SCAN_EARLIEST_YEAR, qzone::current_utc_year());
+    let mut summary = HistorySyncSummary::default();
+    const WINDOW_EMPTY_TAIL_POSITIONS: u32 = 90;
+    const UNFILTERED_EMPTY_TAIL_POSITIONS: u32 = 6_000;
+
+    loop {
+        if archive.cancel.load(Ordering::Relaxed) {
+            save_history_scan_state(app, owner_uin, &state)?;
+            return Ok(summary);
+        }
+
+        if state.stage == "complete" {
+            set_progress(archive, |progress| {
+                progress.message = format!(
+                    "全量历史回溯已完成（2005 年至今，最大 offset {}）",
+                    options.max_offset
+                );
+            });
+            return Ok(summary);
+        }
+
+        let current_stage = state.stage.clone();
+        let (offset, range, stage_label, window_first_page) = match current_stage.as_str() {
+            "windows" => {
+                let Some(window) = windows.get(state.cursor as usize) else {
+                    state.stage = "complete".into();
+                    state.cursor = 0;
+                    state.sub_cursor = 0;
+                    save_history_scan_state(app, owner_uin, &state)?;
+                    set_progress(archive, |progress| {
+                        progress.message = format!(
+                            "全量历史回溯已完成（2005 年至今，最大 offset {}）",
+                            options.max_offset
+                        );
+                    });
+                    return Ok(summary);
+                };
+                if state.sub_cursor > options.max_offset {
+                    state.cursor = state.cursor.saturating_add(1);
+                    state.sub_cursor = 0;
+                    state.empty_positions = 0;
+                    save_history_scan_state(app, owner_uin, &state)?;
+                    continue;
+                }
+                (
+                    state.sub_cursor,
+                    Some((window.begin_time, window.end_time)),
+                    window.label.clone(),
+                    state.sub_cursor == 0,
+                )
+            }
+            "unfiltered" => {
+                if state.sub_cursor > options.max_offset
+                    || state.empty_positions >= UNFILTERED_EMPTY_TAIL_POSITIONS
+                {
+                    state.stage = "windows".into();
+                    state.cursor = 0;
+                    state.sub_cursor = 0;
+                    state.empty_positions = 0;
+                    save_history_scan_state(app, owner_uin, &state)?;
+                    set_progress(archive, |progress| {
+                        progress.message =
+                            "不分时间顺序的全量扫描已完成，正在按 2005 年至今时间窗补充更早记录…"
+                                .into();
+                    });
+                    continue;
+                }
+                (state.sub_cursor, None, "不分时间顺序扫描".to_owned(), false)
+            }
+            _ => return Err("深度历史扫描进度状态无效，请重新开始归档".into()),
+        };
+
+        if let Some(retry_at) = reserve_archive_page(app, owner_uin)? {
+            return Err(format!("ARCHIVE_RATE_LIMIT:{retry_at}"));
+        }
+        set_progress(archive, |progress| {
+            progress.message =
+                format!("全量历史回溯 · {stage_label} · offset {offset}（2005 年至今）…");
+        });
+        let (page, requested_count) = match fetch_history_page(login, offset, owner_name, range)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let detail = concise_archive_error(&error);
+                if summary.scan_error.is_none() {
+                    summary.scan_error =
+                        Some(format!("{stage_label} offset {offset} 读取失败：{detail}"));
+                }
+                match current_stage.as_str() {
+                    "unfiltered" => {
+                        state.stage = "windows".into();
+                        state.cursor = 0;
+                        state.sub_cursor = 0;
+                        state.empty_positions = 0;
+                        save_history_scan_state(app, owner_uin, &state)?;
+                        set_progress(archive, |progress| {
+                            progress.message = format!(
+                                "不分时间顺序扫描在 offset {offset} 中断（{detail}），正在切换到 2005 年至今时间窗继续…"
+                            );
+                        });
+                        continue;
+                    }
+                    "windows" => {
+                        state.cursor = state.cursor.saturating_add(1);
+                        state.sub_cursor = 0;
+                        state.empty_positions = 0;
+                        save_history_scan_state(app, owner_uin, &state)?;
+                        set_progress(archive, |progress| {
+                            progress.message = format!(
+                                "{stage_label} offset {offset} 中断（{detail}），正在尝试下一个时间窗…"
+                            );
+                        });
+                        continue;
+                    }
+                    _ => return Err(error),
+                }
+            }
+        };
+        if current_stage == "windows"
+            && window_first_page
+            && page.record_count > 0
+            && !page.feeds.is_empty()
+            && !page.feeds.iter().any(|feed| {
+                range.is_some_and(|(begin_time, end_time)| {
+                    history_feed_time_in_range(feed, begin_time, end_time)
+                })
+            })
+        {
+            state.stage = "complete".into();
+            state.cursor = 0;
+            state.sub_cursor = 0;
+            state.empty_positions = 0;
+            save_history_scan_state(app, owner_uin, &state)?;
+            set_progress(archive, |progress| {
+                progress.message =
+                    "旧历史接口未按时间窗过滤，已保留不分时间顺序的完整扫描结果".into();
+            });
+            return Ok(summary);
+        }
+        summary.pages = summary.pages.saturating_add(1);
+        summary.deepest_probe_offset = summary.deepest_probe_offset.max(offset);
+        set_progress(archive, |progress| {
+            progress.pages = progress.pages.saturating_add(1);
+        });
+        if page.record_count > 0 {
+            state.empty_positions = 0;
+            state.last_nonempty_offset = state.last_nonempty_offset.max(offset);
+            let saved = save_retried_page(app, owner_uin, &page.feeds)?;
+            summary.records = summary.records.saturating_add(page.record_count as u64);
+            summary.saved = summary.saved.saturating_add(saved);
+            set_progress(archive, |progress| {
+                progress.fetched = progress.fetched.saturating_add(page.record_count as u64);
+                progress.saved = progress.saved.saturating_add(saved);
+                progress.message = format!(
+                    "深度历史扫描 · {stage_label} · offset {offset} 命中 {} 条，继续向前探测…",
+                    page.record_count
+                );
+            });
+        } else {
+            state.empty_positions = state.empty_positions.saturating_add(requested_count);
+        }
+
+        match current_stage.as_str() {
+            "windows" => {
+                state.sub_cursor = offset.saturating_add(requested_count);
+                if state.empty_positions >= WINDOW_EMPTY_TAIL_POSITIONS {
+                    state.cursor = state.cursor.saturating_add(1);
+                    state.sub_cursor = 0;
+                    state.empty_positions = 0;
+                }
+            }
+            "unfiltered" => {
+                state.sub_cursor = offset.saturating_add(requested_count);
+                if state.empty_positions >= UNFILTERED_EMPTY_TAIL_POSITIONS {
+                    state.stage = "windows".into();
+                    state.cursor = 0;
+                    state.sub_cursor = 0;
+                    state.empty_positions = 0;
+                }
+            }
+            _ => {}
+        }
+        summary.estimated_end_offset = state.last_nonempty_offset;
+        save_history_scan_state(app, owner_uin, &state)?;
+        tokio::time::sleep(std::time::Duration::from_millis(archive_page_delay_ms(
+            interval_ms,
+        )))
+        .await;
+    }
+}
+
 fn interaction_error_can_be_partial(error: &str) -> bool {
     error.contains("QQ 空间接口暂时不可用")
         || error.starts_with("获取空间动态失败")
@@ -2406,14 +3223,74 @@ fn interaction_failure_can_finish(
             && interaction_error_can_be_partial(error))
 }
 
+fn visible_sync_outcome(summary: &VisibleSyncSummary, error: Option<&str>) -> String {
+    match error {
+        Some(error) => format!("本人可见说说本次未成功（{error}）"),
+        None => format!(
+            "已同步 {} / {} 条本人可见说说及评论回复",
+            summary.moments, summary.total
+        ),
+    }
+}
+
+fn history_scan_outcome(
+    summary: &HistorySyncSummary,
+    error: Option<&str>,
+    local_history_records: u64,
+) -> String {
+    match error {
+        Some(error) => format!(
+            "旧历史接口未完整完成（{error}），本地累计历史记录 {local_history_records} 条"
+        ),
+        None => format!(
+            "本次读取 {} 条历史消息残留（最后命中约 offset {}，空尾最深验证至 {}），本地累计历史记录 {} 条",
+            summary.records,
+            summary.estimated_end_offset,
+            summary.deepest_probe_offset,
+            local_history_records
+        ),
+    }
+}
+
 #[tauri::command]
 pub async fn start_feed_archive(
     app: tauri::AppHandle,
     login: tauri::State<'_, QLoginState>,
     archive: tauri::State<'_, ArchiveState>,
     interval_ms: u64,
+    history_scan: Option<HistoryScanOptions>,
+) -> Result<ArchiveProgress, String> {
+    run_feed_archive(app, login, archive, interval_ms, history_scan, false).await
+}
+
+pub(crate) async fn resume_feed_archive(
+    app: tauri::AppHandle,
+    login: tauri::State<'_, QLoginState>,
+    archive: tauri::State<'_, ArchiveState>,
+    interval_ms: u64,
+) -> Result<ArchiveProgress, String> {
+    run_feed_archive(app, login, archive, interval_ms, None, true).await
+}
+
+async fn run_feed_archive(
+    app: tauri::AppHandle,
+    login: tauri::State<'_, QLoginState>,
+    archive: tauri::State<'_, ArchiveState>,
+    interval_ms: u64,
+    history_scan: Option<HistoryScanOptions>,
+    interactions_only: bool,
 ) -> Result<ArchiveProgress, String> {
     let interval_ms = interval_ms.clamp(2_000, 30_000);
+    let history_scan = history_scan.map(HistoryScanOptions::validate).transpose()?;
+    {
+        let progress = archive.progress.lock().map_err(|_| "归档状态锁已损坏")?;
+        if progress.status == "running" {
+            return Err("已有归档任务正在运行".into());
+        }
+    }
+    let owner_uin = login.qzone_auth().await?.uin;
+    let saved_skip_count = unresolved_skip_count(&app, &owner_uin)?;
+    let checkpoint = load_checkpoint(&app, &owner_uin)?;
     {
         let mut progress = archive.progress.lock().map_err(|_| "归档状态锁已损坏")?;
         if progress.status == "running" {
@@ -2424,94 +3301,109 @@ pub async fn start_feed_archive(
             pages: 0,
             fetched: 0,
             saved: 0,
-            skipped: 0,
+            skipped: saved_skip_count,
             message: "正在准备归档…".into(),
             retry_at: None,
         };
     }
     archive.cancel.store(false, Ordering::Relaxed);
-    let owner_uin = login.qzone_auth().await?.uin;
-    let saved_skip_count = unresolved_skip_count(&app, &owner_uin)?;
-    set_progress(&archive, |progress| progress.skipped = saved_skip_count);
-    let checkpoint = load_checkpoint(&app, &owner_uin)?;
+    let resume_at = now();
     let stale_checkpoint = checkpoint
         .as_ref()
-        .is_some_and(|value| checkpoint_is_stale(value, now()));
-    let mut reset_checkpoint_stats = stale_checkpoint;
-    let mut cursor = checkpoint
-        .as_ref()
-        .filter(|_| !stale_checkpoint)
-        .map(|value| value.cursor.clone());
+        .is_some_and(|value| checkpoint_is_stale(value, resume_at));
+    let mut cursor = checkpoint.as_ref().map(|value| {
+        let original = value.cursor.clone();
+        if checkpoint_is_stale(value, resume_at) {
+            refresh_feed_cursor(&original, resume_at)
+        } else {
+            original
+        }
+    });
     let mut seen_cursors = HashSet::new();
-    if stale_checkpoint {
-        set_progress(&archive, |progress| {
-            progress.message =
-                "上次分页位置已超过 10 分钟，正在从第一页重新校验；已保存记录会自动去重。".into();
-        });
-    } else if let Some(checkpoint) = checkpoint.as_ref() {
-        let saved_cursor = &checkpoint.cursor;
+    if let (Some(checkpoint), Some(saved_cursor)) = (checkpoint.as_ref(), cursor.as_ref()) {
         seen_cursors.insert(saved_cursor.clone());
         set_progress(&archive, |progress| {
             progress.pages = checkpoint.pages;
             progress.fetched = checkpoint.fetched;
             progress.saved = checkpoint.saved;
-            progress.message = format!("已恢复上次进度：{} 页，正在继续归档…", checkpoint.pages);
+            progress.message = if stale_checkpoint {
+                format!(
+                    "已刷新上次分页游标并保留 offset/base_time，正在从第 {} 页继续归档…",
+                    checkpoint.pages.saturating_add(1)
+                )
+            } else {
+                format!("已恢复上次进度：{} 页，正在继续归档…", checkpoint.pages)
+            };
         });
     }
     let mut visible_summary = VisibleSyncSummary::default();
     let mut history_summary = HistorySyncSummary::default();
     let mut visible_sync_error: Option<String> = None;
     let mut history_sync_error: Option<String> = None;
+    let mut nickname_lookup_error: Option<String> = None;
     let interaction_result: Result<(), String> = async {
-        match sync_visible_moments(&app, &login, &archive, &owner_uin, interval_ms).await {
-            Ok(summary) => visible_summary = summary,
-            Err(error) if error.starts_with("ARCHIVE_RATE_LIMIT:") => return Err(error),
-            Err(error) => {
-                visible_sync_error = Some(concise_archive_error(&error));
-                set_progress(&archive, |progress| {
-                    progress.message = "本人说说接口暂时不可用，正在改用历史消息接口继续归档…".into();
-                });
-            }
-        }
-        if visible_summary.owner_name.is_none() {
+        if interactions_only {
             set_progress(&archive, |progress| {
-                progress.message =
-                    "本人可见说说未提供昵称，正在通过 QQ 资料接口确认历史记录归属…".into();
+                progress.message = "历史回溯已完成，正在从上次断点继续补齐互动分页…".into();
             });
-            match qzone::fetch_portrait_names(&login, [owner_uin.clone()]).await {
-                Ok(names) => {
-                    visible_summary.owner_name = names
-                        .get(&owner_uin)
-                        .map(String::as_str)
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty() && *name != owner_uin)
-                        .map(str::to_owned);
-                }
+        } else {
+            match sync_visible_moments(&app, &login, &archive, &owner_uin, interval_ms).await {
+                Ok(summary) => visible_summary = summary,
+                Err(error) if error.starts_with("ARCHIVE_RATE_LIMIT:") => return Err(error),
                 Err(error) => {
-                    history_sync_error = Some(concise_archive_error(&format!(
-                        "无法补全本人昵称：{error}"
-                    )));
+                    visible_sync_error = Some(concise_archive_error(&error));
+                    set_progress(&archive, |progress| {
+                        progress.message =
+                            "本人说说接口暂时不可用，正在改用历史消息接口继续归档…".into();
+                    });
                 }
             }
-        }
-        match sync_history_messages(
-            &app,
-            &login,
-            &archive,
-            &owner_uin,
-            visible_summary.owner_name.as_deref(),
-            interval_ms,
-        )
-        .await
-        {
-            Ok(summary) => history_summary = summary,
-            Err(error) if error.starts_with("ARCHIVE_RATE_LIMIT:") => return Err(error),
-            Err(error) => {
-                history_sync_error = Some(concise_archive_error(&error));
+            if visible_summary.owner_name.is_none() {
                 set_progress(&archive, |progress| {
                     progress.message =
-                        "历史消息接口暂时不可用，正在用互动通知接口补充已删除残留…".into();
+                        "本人可见说说未提供昵称，正在通过 QQ 资料接口确认历史记录归属…".into();
                 });
+                match qzone::fetch_portrait_names(&login, [owner_uin.clone()]).await {
+                    Ok(names) => {
+                        visible_summary.owner_name = names
+                            .get(&owner_uin)
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty() && *name != owner_uin)
+                            .map(str::to_owned);
+                    }
+                    Err(error) => {
+                        nickname_lookup_error = Some(concise_archive_error(&format!(
+                            "无法补全本人昵称：{error}"
+                        )));
+                    }
+                }
+            }
+            match sync_history_messages(
+                &app,
+                &login,
+                &archive,
+                &owner_uin,
+                visible_summary.owner_name.as_deref(),
+                interval_ms,
+                history_scan.as_ref(),
+            )
+            .await
+            {
+                Ok(mut summary) => {
+                    if let Some(error) = summary.scan_error.take() {
+                        history_sync_error = Some(error);
+                    }
+                    history_summary = summary;
+                }
+                Err(error) if error.starts_with("ARCHIVE_RATE_LIMIT:") => return Err(error),
+                Err(error) => {
+                    history_sync_error = Some(concise_archive_error(&error));
+                    set_progress(&archive, |progress| {
+                        progress.message =
+                            "历史消息接口暂时不可用，正在用互动通知接口补充已删除残留…".into();
+                    });
+                }
             }
         }
         loop {
@@ -2612,7 +3504,48 @@ pub async fn start_feed_archive(
                             page
                         }
                         Err(error) if qzone::feed_error_is_transient(&error) => {
-                            return Err(transient_archive_error(&error));
+                            let details =
+                                parse_feed_cursor(current_cursor).map_err(|cursor_error| {
+                                    format!("{error}；且无法探测邻近游标：{cursor_error}")
+                                })?;
+                            set_progress(&archive, |progress| {
+                                progress.message = format!(
+                                    "分页 offset {} 连续返回临时错误，正在探测邻近游标以恢复更早记录…",
+                                    details.offset
+                                );
+                            });
+                            match fetch_after_skipped_cursor(
+                                &app,
+                                &login,
+                                &archive,
+                                &owner_uin,
+                                current_cursor,
+                                1,
+                                interval_ms,
+                            )
+                            .await
+                            {
+                                Ok((page, resume_cursor, offset_advance)) => {
+                                    skipped_page = Some((
+                                        current_cursor.to_owned(),
+                                        resume_cursor,
+                                        details,
+                                        offset_advance,
+                                        error,
+                                    ));
+                                    page
+                                }
+                                Err(probe_error)
+                                    if probe_error.starts_with("ARCHIVE_RATE_LIMIT:") =>
+                                {
+                                    return Err(probe_error);
+                                }
+                                Err(probe_error) => {
+                                    return Err(transient_archive_error(&format!(
+                                        "{error}；邻近游标恢复失败：{probe_error}"
+                                    )));
+                                }
+                            }
                         }
                         Err(error) => return Err(error),
                     }
@@ -2664,8 +3597,7 @@ pub async fn start_feed_archive(
                     },
                 )?;
             }
-            let saved = save_page(&app, &owner_uin, &page.feeds, next, reset_checkpoint_stats)?;
-            reset_checkpoint_stats = false;
+            let saved = save_page(&app, &owner_uin, &page.feeds, next)?;
             let skip_count = unresolved_skip_count(&app, &owner_uin)?;
             set_progress(&archive, |progress| {
                 progress.pages += 1;
@@ -2703,7 +3635,7 @@ pub async fn start_feed_archive(
                         format!("已补全 {updated} 条互动记录的 QQ 昵称，正在整理结果…");
                 });
             }
-            None
+            nickname_lookup_error
         }
         Err(error) => Some(concise_archive_error(&error)),
     };
@@ -2713,12 +3645,29 @@ pub async fn start_feed_archive(
             if interaction_failure_can_finish(
                 &error,
                 visible_summary.moments,
-                history_summary.saved,
+                history_summary
+                    .saved
+                    .max(quality_summary.historical_interactions),
             ) =>
         {
             Err(format!("ARCHIVE_INTERACTIONS_UNAVAILABLE:{error}"))
         }
         result => result,
+    };
+    let (visible_outcome, history_outcome) = if interactions_only {
+        (
+            "本人可见说说本轮未重复扫描".to_owned(),
+            "历史回溯本轮未重复扫描".to_owned(),
+        )
+    } else {
+        (
+            visible_sync_outcome(&visible_summary, visible_sync_error.as_deref()),
+            history_scan_outcome(
+                &history_summary,
+                history_sync_error.as_deref(),
+                quality_summary.historical_interactions,
+            ),
+        )
     };
     match &result {
         Ok(()) if archive.cancel.load(Ordering::Relaxed) => set_progress(&archive, |p| {
@@ -2727,47 +3676,28 @@ pub async fn start_feed_archive(
             p.retry_at = None;
         }),
         Ok(()) => set_progress(&archive, |p| {
-            p.status = "completed";
-            p.message = if let (Some(visible_error), Some(history_error)) =
-                (visible_sync_error.as_deref(), history_sync_error.as_deref())
-            {
-                format!(
-                    "互动通知归档已完成；但可见说说接口（{visible_error}）和历史消息接口（{history_error}）暂时不可用，请稍后重试"
-                )
-            } else if let Some(error) = visible_sync_error.as_deref() {
-                format!(
-                    "已读取 {} 条历史消息残留（最后命中约 offset {}，空尾最深验证至 {}）并完成互动补充；但可见说说接口暂时不可用（{error}），稍后重试可补齐仍存在的正文和评论回复",
-                    history_summary.records,
-                    history_summary.estimated_end_offset,
-                    history_summary.deepest_probe_offset
-                )
-            } else if let Some(error) = history_sync_error.as_deref() {
-                format!(
-                    "已同步 {} / {} 条本人可见说说并完成互动补充；但历史消息接口暂时不可用（{error}），稍后重试可补齐更多已删除残留",
-                    visible_summary.moments, visible_summary.total
-                )
-            } else if p.skipped > 0 {
-                format!(
-                    "归档完成：已同步 {} / {} 条本人可见说说、{} 条历史消息残留（最后命中约 offset {}，空尾最深验证至 {}），共保存 {} 条接口记录；另有 {} 个异常位置可单独重试",
-                    visible_summary.moments,
-                    visible_summary.total,
-                    history_summary.records,
-                    history_summary.estimated_end_offset,
-                    history_summary.deepest_probe_offset,
-                    p.saved,
-                    p.skipped
-                )
-            } else {
-                format!(
-                    "归档完成：已同步 {} / {} 条本人可见说说及评论回复，并合并 {} 条历史消息残留（最后命中约 offset {}，空尾最深验证至 {}），共保存 {} 条接口记录",
-                    visible_summary.moments,
-                    visible_summary.total,
-                    history_summary.records,
-                    history_summary.estimated_end_offset,
-                    history_summary.deepest_probe_offset,
-                    p.saved
-                )
-            };
+            let incomplete =
+                visible_sync_error.is_some() || history_sync_error.is_some() || p.skipped > 0;
+            p.status = if incomplete { "partial" } else { "completed" };
+            p.message = format!(
+                "{}：{}；{}；本次写入 {} 条接口记录{}",
+                if incomplete {
+                    "归档部分完成"
+                } else {
+                    "归档完成"
+                },
+                visible_outcome,
+                history_outcome,
+                p.saved,
+                if p.skipped > 0 {
+                    format!("；另有 {} 个异常位置可单独重试", p.skipped)
+                } else {
+                    String::new()
+                }
+            );
+            if incomplete {
+                p.message.push_str("；请点击“继续归档”补齐剩余内容");
+            }
             p.retry_at = None;
         }),
         Err(error) if error.starts_with("ARCHIVE_INTERACTIONS_UNAVAILABLE:") => {
@@ -2775,15 +3705,9 @@ pub async fn start_feed_archive(
                 let detail = concise_archive_error(
                     error.trim_start_matches("ARCHIVE_INTERACTIONS_UNAVAILABLE:"),
                 );
-                p.status = "completed";
+                p.status = "partial";
                 p.message = format!(
-                    "已保存 {} / {} 条本人可见说说及评论回复，并读取 {} 条历史消息残留（最后命中约 offset {}，空尾最深验证至 {}）；互动通知接口暂时不可用（{}），点赞等互动尚未补齐，请稍后继续归档",
-                    visible_summary.moments,
-                    visible_summary.total,
-                    history_summary.records,
-                    history_summary.estimated_end_offset,
-                    history_summary.deepest_probe_offset,
-                    detail
+                    "归档部分完成：{visible_outcome}；{history_outcome}；互动通知接口暂时不可用（{detail}），点赞等互动尚未补齐，请点击“继续归档”重试"
                 );
                 p.retry_at = None;
             });
@@ -2817,7 +3741,7 @@ pub async fn start_feed_archive(
     }
     if let Some(error) = nickname_repair_error {
         set_progress(&archive, |progress| {
-            if matches!(progress.status, "completed" | "cancelled") {
+            if matches!(progress.status, "completed" | "partial" | "cancelled") {
                 progress.message.push_str(&format!(
                     "；部分 QQ 昵称暂未补全（{error}），下次归档会继续重试"
                 ));
@@ -2825,10 +3749,9 @@ pub async fn start_feed_archive(
         });
     }
     set_progress(&archive, |progress| {
-        if matches!(progress.status, "completed" | "cancelled") {
+        if matches!(progress.status, "completed" | "partial" | "cancelled") {
             progress.message.push_str(&format!(
-                "；本地累计历史记录 {} 条，其中已取得 {} 条评论正文、{} 条仅保留互动痕迹，未解析昵称 {} 条",
-                quality_summary.historical_interactions,
+                "；互动完整度：已取得 {} 条评论正文、{} 条仅保留互动痕迹，未解析昵称 {} 条",
                 quality_summary.real_comment_bodies,
                 quality_summary.placeholder_comments,
                 quality_summary.unresolved_names
@@ -2840,6 +3763,14 @@ pub async fn start_feed_archive(
         .lock()
         .map_err(|_| "归档状态锁已损坏")?
         .clone();
+    if matches!(progress.status(), "completed" | "partial") {
+        let prefetch_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = prefetch_available_images(prefetch_app).await {
+                eprintln!("[QZONE IMAGE CACHE] 自动缓存图片未完成：{error}");
+            }
+        });
+    }
     if result.as_ref().is_err_and(|error| {
         error.starts_with("ARCHIVE_RATE_LIMIT:")
             || error.starts_with("ARCHIVE_INTERACTIONS_UNAVAILABLE:")
@@ -2850,15 +3781,76 @@ pub async fn start_feed_archive(
     }
 }
 
+fn hydrate_archive_progress(
+    checkpoint: Option<(i64, i64, i64)>,
+    unresolved_skips: i64,
+) -> Option<ArchiveProgress> {
+    if checkpoint.is_none() && unresolved_skips <= 0 {
+        return None;
+    }
+    let (pages, fetched, saved) = checkpoint.unwrap_or((0, 0, 0));
+    let mut message = if checkpoint.is_some() {
+        format!("上次归档已暂停：已读取 {pages} 页、写入 {saved} 条接口记录")
+    } else {
+        "上次归档已暂停".to_owned()
+    };
+    if unresolved_skips > 0 {
+        message.push_str(&format!("；仍有 {unresolved_skips} 个异常位置待重试"));
+    } else {
+        message.push_str("；请点击“继续归档”处理剩余内容");
+    }
+    message.push_str("。");
+    Some(ArchiveProgress {
+        status: "partial",
+        pages: pages.max(0) as u32,
+        fetched: fetched.max(0) as u64,
+        saved: saved.max(0) as u64,
+        skipped: unresolved_skips.max(0) as u32,
+        message,
+        retry_at: None,
+    })
+}
+
 #[tauri::command]
-pub fn get_archive_progress(
+pub async fn get_archive_progress(
+    app: tauri::AppHandle,
+    login: tauri::State<'_, QLoginState>,
     state: tauri::State<'_, ArchiveState>,
 ) -> Result<ArchiveProgress, String> {
-    state
+    let current = state
         .progress
         .lock()
         .map(|value| value.clone())
-        .map_err(|_| "归档状态锁已损坏".into())
+        .map_err(|_| "归档状态锁已损坏".to_string())?;
+    let login_expired = current.status() == "error" && current.message.contains("请先登录");
+    if current.status() != "idle" && !login_expired {
+        return Ok(current);
+    }
+    let Ok(auth) = login.qzone_auth().await else {
+        return Ok(current);
+    };
+    let connection = open_database(&app)?;
+    let checkpoint = connection
+        .query_row(
+            "SELECT pages,fetched,saved FROM archive_checkpoints WHERE owner_uin=?1",
+            params![auth.uin],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| format!("读取归档进度失败：{error}"))?;
+    let unresolved_skips = connection
+        .query_row(
+            "SELECT COUNT(*) FROM archive_skips WHERE owner_uin=?1 AND resolved_at IS NULL",
+            params![auth.uin],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("读取待重试异常数量失败：{error}"))?;
+    let hydrated = hydrate_archive_progress(checkpoint, unresolved_skips);
+    Ok(if login_expired {
+        hydrated.unwrap_or_default()
+    } else {
+        hydrated.unwrap_or(current)
+    })
 }
 
 #[tauri::command]
@@ -3997,6 +4989,12 @@ pub async fn clear_archived_feeds(
             params![owner_uin],
         )
         .map_err(|error| format!("清空归档频率记录失败：{error}"))?;
+    connection
+        .execute(
+            "DELETE FROM archive_history_scan_state WHERE owner_uin=?1",
+            params![owner_uin],
+        )
+        .map_err(|error| format!("清空深度历史扫描进度失败：{error}"))?;
     Ok(dynamics as u64)
 }
 
@@ -4732,14 +5730,54 @@ pub async fn list_qzone_library_years(
 mod tests {
     use super::{
         advance_feed_cursor, archive_page_delay_ms, canonical_qzone_cell_id, checkpoint_is_stale,
-        comment_from_values, export_time_html, interaction_failure_can_finish, library_created_at,
-        merge_comments, migrate_history_guestbook_records, migrate_library_guestbook_timestamps,
-        parse_feed, parse_feed_cursor, render_archive_html, serialize_query_pairs,
+        comment_from_values, export_time_html, history_feed_time_in_range, history_scan_windows,
+        hydrate_archive_progress, image_cache_status_for_error, image_download_error,
+        image_error_is_unavailable, interaction_failure_can_finish,
+        is_qq_missing_image_placeholder, library_created_at, merge_comments,
+        migrate_history_guestbook_records, migrate_library_guestbook_timestamps, parse_feed,
+        parse_feed_cursor, refresh_feed_cursor, render_archive_html, serialize_query_pairs,
         skip_probe_offsets, video_cover_url, video_urls, ArchiveCheckpoint, ArchiveComment,
-        ArchiveItem, ArchiveReply, FeedCursorDetails,
+        ArchiveItem, ArchiveReply, FeedCursorDetails, HistoryScanState,
     };
     use rusqlite::{params, Connection};
     use serde_json::json;
+
+    #[test]
+    fn missing_image_placeholders_and_permission_failures_are_unavailable() {
+        let mut placeholder = vec![0_u8; 1_547];
+        placeholder[..6].copy_from_slice(b"GIF87a");
+        placeholder[6..10].copy_from_slice(&[98, 0, 98, 0]);
+        assert!(is_qq_missing_image_placeholder(&placeholder));
+
+        for last_error in ["QQ 返回了图片不存在占位图", "HTTP 403", "HTTP 404"] {
+            let error = image_download_error(last_error);
+            assert!(image_error_is_unavailable(&error), "{error}");
+            assert_eq!(image_cache_status_for_error(&error), "unavailable");
+        }
+    }
+
+    #[test]
+    fn transient_image_errors_remain_retryable() {
+        let error = image_download_error("请求图片失败：operation timed out");
+        assert!(!image_error_is_unavailable(&error));
+        assert_eq!(image_cache_status_for_error(&error), "error");
+    }
+
+    #[test]
+    fn restores_paused_progress_from_checkpoint_and_skips() {
+        let progress = hydrate_archive_progress(Some((64, 638, 638)), 5).unwrap();
+        assert_eq!(progress.status(), "partial");
+        assert_eq!(progress.pages, 64);
+        assert_eq!(progress.fetched, 638);
+        assert_eq!(progress.saved, 638);
+        assert_eq!(progress.skipped, 5);
+        assert!(progress.message.contains("5 个异常位置"));
+
+        let skips_only = hydrate_archive_progress(None, 2).unwrap();
+        assert_eq!(skips_only.status(), "partial");
+        assert_eq!(skips_only.skipped, 2);
+        assert!(hydrate_archive_progress(None, 0).is_none());
+    }
 
     #[test]
     fn exported_missing_times_are_explicitly_unknown() {
@@ -4750,6 +5788,66 @@ mod tests {
             export_time_html(1_534_743_240),
             "<time data-time=\"1534743240\">时间未知</time>"
         );
+    }
+
+    #[test]
+    fn full_history_scan_starts_with_unfiltered_sequence() {
+        let state = HistoryScanState::initial("v3:200000".into());
+        assert_eq!(state.stage, "unfiltered");
+        assert_eq!(state.cursor, 0);
+        assert_eq!(state.sub_cursor, 0);
+    }
+
+    #[test]
+    fn refreshes_stale_cursor_without_losing_offset_or_base_time() {
+        let cursor = "att=back%5Fserver%5Finfo%3Doffset%253D1166%2526total%253D18%2526basetime%253D1498540084%2526feedsource%253D1%26lastrefreshtime%3D1798013028%26lastseparatortime%3D0%26loadcount%3D76%26refresh%5Fid%3D1798013029&tl=1498540084";
+        let refreshed = refresh_feed_cursor(cursor, 1_798_013_378);
+
+        assert_eq!(
+            parse_feed_cursor(&refreshed).unwrap(),
+            FeedCursorDetails {
+                offset: 1166,
+                base_time: 1498540084,
+                load_count: 76,
+            }
+        );
+        let outer = super::parse_query_pairs(&refreshed);
+        let attach = super::parse_query_pairs(super::pair_value(&outer, "att").unwrap());
+        assert_eq!(
+            super::pair_value(&attach, "lastrefreshtime"),
+            Some("1798013378")
+        );
+        assert_eq!(super::pair_value(&attach, "refresh_id"), Some("1798013378"));
+        assert_eq!(super::pair_value(&outer, "tl"), Some("1498540084"));
+        assert!(refreshed.contains("back%5Fserver%5Finfo%3D"));
+        assert!(refreshed.contains("lastrefreshtime%3D1798013378"));
+        assert!(refreshed.contains("refresh%5Fid%3D1798013378"));
+    }
+
+    #[test]
+    fn history_window_check_uses_event_time() {
+        let feed = json!({ "comm": { "time": 1_400_000_000_i64 } });
+        assert!(history_feed_time_in_range(
+            &feed,
+            1_399_000_000,
+            1_401_000_000
+        ));
+        assert!(!history_feed_time_in_range(
+            &feed,
+            1_401_000_000,
+            1_402_000_000
+        ));
+    }
+
+    #[test]
+    fn deep_history_windows_cover_target_year_half_years() {
+        let windows = history_scan_windows(2014, 2016);
+        assert_eq!(windows.len(), 6);
+        assert_eq!(windows[0].label, "2016 年上半年");
+        assert_eq!(windows.last().unwrap().label, "2014 年下半年");
+        assert!(windows
+            .iter()
+            .all(|window| window.begin_time < window.end_time));
     }
 
     #[test]
